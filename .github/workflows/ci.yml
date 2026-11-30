@@ -31,3 +31,71 @@ jobs:
         run: cargo fmt --all --check
       - name: clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  docker:
+    name: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # `load`, so the image lands in the local daemon for the steps below.
+      #
+      # The GitHub Actions cache holds the layers between runs. Note what that
+      # does and does not buy: the Dockerfile copies the whole source and builds
+      # in one step, so any change to it invalidates that layer and the Rust
+      # compile runs again. Splitting the dependency build into its own layer —
+      # cargo-chef, or a manifests-only pre-build — is what would make a changed
+      # source file cheap.
+      - name: build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: ducktails:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Fixed timestamps, so the window below selects the same lines every run.
+      - name: write a log file
+        run: |
+          mkdir -p ci-logs
+          cat > ci-logs/app.log <<'EOF'
+          2026-01-01T00:00:00Z level=info msg=started
+          2026-01-01T00:00:01Z level=error msg="went wrong" code=500
+          2026-01-01T00:00:02Z level=info msg=done
+          EOF
+
+      - name: serve it
+        run: |
+          docker run -d --name ducktails -p 3100:3100 \
+            -v "$PWD/ci-logs:/logs:ro" ducktails:ci serve '/logs/*.log'
+          timeout 60 bash -c 'until curl -sf localhost:3100/ready >/dev/null; do sleep 1; done'
+
+      # A log query returns Loki's `streams`: the one error line, and only it.
+      - name: query the lines
+        run: |
+          curl -sfG localhost:3100/loki/api/v1/query_range \
+            --data-urlencode 'query={} |= "error"' \
+            --data-urlencode 'start=2025-12-31T23:59:00Z' \
+            --data-urlencode 'end=2026-01-01T00:01:00Z' \
+          | tee /dev/stderr \
+          | jq -e '
+              .data.resultType == "streams"
+              and ([.data.result[].values[]] | length) == 1
+              and (.data.result[0].values[0][1] | contains("level=error"))
+            '
+
+      # And a metric query returns a `vector`: all three lines in the window.
+      - name: query a sample
+        run: |
+          curl -sfG localhost:3100/loki/api/v1/query \
+            --data-urlencode 'query=count_over_time({}[5m])' \
+            --data-urlencode 'time=2026-01-01T00:00:02Z' \
+          | tee /dev/stderr \
+          | jq -e '.data.resultType == "vector" and .data.result[0].value[1] == "3"'
+
+      - name: logs
+        if: always()
+        run: docker logs ducktails || true
