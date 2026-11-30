@@ -42,12 +42,7 @@ jobs:
 
       # `load`, so the image lands in the local daemon for the steps below.
       #
-      # The GitHub Actions cache holds the layers between runs. Note what that
-      # does and does not buy: the Dockerfile copies the whole source and builds
-      # in one step, so any change to it invalidates that layer and the Rust
-      # compile runs again. Splitting the dependency build into its own layer —
-      # cargo-chef, or a manifests-only pre-build — is what would make a changed
-      # source file cheap.
+      # The GitHub Actions cache holds the layers between runs.
       - name: build the image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
