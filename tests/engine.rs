@@ -264,6 +264,80 @@ async fn the_pipeline_reads_the_line_view_without_casting_it() -> Result<()> {
     Ok(())
 }
 
+/// The optimized plan of `query`, as text.
+async fn optimized(pattern: &str, query: &str) -> Result<String> {
+    let ast = Parser::parse(query).expect("test query must parse");
+    let now: DateTime<Utc> = "2026-11-27T10:00:00Z".parse().expect("instant");
+    Ok(SessionContext::new()
+        .execute_logical_plan(plan(
+            &Catalog::files(pattern),
+            &Query::new(ast).with_end(Some(now)),
+        )?)
+        .await?
+        .into_optimized_plan()?
+        .display_indent()
+        .to_string())
+}
+
+/// A metric query extracts the labels it groups by and nothing else.
+///
+/// The rows it answers with are samples, so every other label is work with
+/// nowhere to go: no list to build, no label set to canonicalise, and no
+/// fingerprint to take. What is left is one `logfmt_field` per grouped label,
+/// giving the aggregate a column to group on.
+#[tokio::test]
+async fn a_metric_query_parses_only_the_labels_it_groups_by() -> Result<()> {
+    let (_dir, pattern) = logfmt_log_file();
+
+    let plan = optimized(
+        &pattern,
+        "sum by (level) (count_over_time({} | logfmt [5m]))",
+    )
+    .await?;
+    assert!(
+        plan.contains(r#"logfmt_field"#) && plan.contains(r#"Utf8("level")"#),
+        "expected the grouped label to be parsed on its own:\n{plan}"
+    );
+    for absent in ["logfmt_parse", "label_set", "labels_fingerprint"] {
+        assert!(
+            !plan.contains(absent),
+            "{absent} builds labels the query cannot use:\n{plan}"
+        );
+    }
+    Ok(())
+}
+
+/// A label filter reads its own label, not the list a parser stage built.
+///
+/// The optimizer inlines a projection's expression into a filter above it, so a
+/// filter reading `labels` parses the whole line a second time. Reading the
+/// label it compares costs a parse that keeps one value, and leaves the list —
+/// which a log query answers with — built exactly once.
+#[tokio::test]
+async fn a_label_filter_parses_only_its_own_label() -> Result<()> {
+    let (_dir, pattern) = typed_logfmt_log_file();
+
+    // A typed filter reads the label and compares it; a string filter reads it
+    // and tests it. Both read the one label, out of the line.
+    for (query, comparison) in [
+        (r#"{} | logfmt | code>=500"#, "label_number_ge("),
+        (r#"{} | logfmt | level="error""#, "= Utf8View(\"error\")"),
+    ] {
+        let plan = optimized(&pattern, query).await?;
+        assert_eq!(
+            plan.matches("logfmt_parse").count(),
+            1,
+            "the labels a log query answers with are built once:\n{plan}"
+        );
+        assert!(
+            plan.contains("logfmt_field("),
+            "the filter reads its own label:\n{plan}"
+        );
+        assert!(plan.contains(comparison), "query: {query}\n{plan}");
+    }
+    Ok(())
+}
+
 /// Label filters, and in particular the two cases where Loki is deliberately
 /// asymmetric: a *missing* label reads as `""` for a string filter but drops the
 /// line for a typed one, while an *unparseable* one keeps the line.

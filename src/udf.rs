@@ -133,6 +133,106 @@ impl ScalarUDFImpl for LogfmtParse {
     }
 }
 
+/// `logfmt_field(line, name) -> Utf8View`.
+///
+/// The same parse as `logfmt_parse`, keeping one label and returning its value
+/// rather than a list — DuckDB's "shredding", applied while parsing instead of
+/// afterwards. NULL when the line carries no such label, as `label_value` is.
+///
+/// A column per label rather than one call returning all of them: the value is
+/// then a plain column reference, which is the one shape the optimizer will not
+/// pull back into the filter above it. A struct of every wanted label would
+/// parse once instead of once per label, but `get_field` is cheap enough to
+/// move towards the leaves, and the filter ends up evaluating the parse a second
+/// time — twice the work for a query naming one or two labels, which is the
+/// query people write.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct LogfmtField {
+    signature: Signature,
+}
+
+impl LogfmtField {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::exact(
+                vec![DataType::Utf8View, DataType::Utf8],
+                Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl Default for LogfmtField {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn logfmt_field() -> ScalarUDF {
+    ScalarUDF::from(LogfmtField::new())
+}
+
+impl ScalarUDFImpl for LogfmtField {
+    fn name(&self) -> &str {
+        "logfmt_field"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
+        // As `label_value`: the value keeps viewing the line it was parsed out
+        // of.
+        Ok(DataType::Utf8View)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ColumnarValue::Scalar(ScalarValue::Utf8(Some(name))) = &args.args[1] else {
+            return Err(DataFusionError::NotImplemented(
+                "logfmt_field: the label name must be a string literal".to_string(),
+            ));
+        };
+
+        let lines = args.args[0].to_array(args.number_rows)?;
+        let lines = lines.as_string_view();
+
+        // As in `logfmt_parse`: the line's blocks are registered first, so a
+        // value too long to inline is a view into the line rather than a copy.
+        let mut values = StringViewBuilder::with_capacity(lines.len());
+        for buffer in lines.data_buffers() {
+            values.append_block(buffer.clone());
+        }
+
+        for i in 0..lines.len() {
+            if lines.is_null(i) {
+                values.append_null();
+                continue;
+            }
+
+            let line = lines.value(i);
+            let line_view = ByteView::from(lines.views()[i]);
+
+            // The *last* entry for a key is the live one, as everywhere else, so
+            // the parse runs to the end of the line rather than stopping at the
+            // first match.
+            let mut found = None;
+            for (key, value) in parse_logfmt(line) {
+                if key == name.as_str() {
+                    found = Some(value);
+                }
+            }
+
+            match found {
+                Some(text) => append_label(&mut values, &line_view, line, text)?,
+                None => values.append_null(),
+            }
+        }
+
+        Ok(ColumnarValue::Array(Arc::new(values.finish()) as ArrayRef))
+    }
+}
+
 /// Appends one key or value, pointing into the line's own bytes where it can.
 ///
 /// Three cases, cheapest first. At most `MAX_INLINE_VIEW_LEN` bytes are held
@@ -785,15 +885,16 @@ impl ScalarUDFImpl for LabelsFingerprint {
     }
 }
 
-/// `label_<kind>_<op>(labels, name, value) -> Boolean`.
+/// `label_<kind>_<op>(text, value) -> Boolean`.
 ///
-/// A typed label filter in one call: look the label up, read it as a number, a
-/// duration or a byte size, and compare.
+/// Reads a label's text as a number, a duration or a byte size and compares it.
+/// Finding the label is somebody else's job — a column reference, `label_value`
+/// or `logfmt_field`, whichever the pipeline left it in — so this knows about
+/// one thing.
 ///
 /// One call rather than the `CASE` this replaces, because the optimizer rewrites
-/// that `CASE` into boolean logic and duplicates the value expression — which,
-/// once filter pushdown inlines `logfmt_parse` into it, means parsing every line
-/// several times per batch.
+/// that `CASE` into boolean logic and duplicates the value expression — three
+/// parses per row where the label's text is anything but a plain column read.
 ///
 /// The kind and the comparison are the *function*, not arguments to it: the
 /// planner knows both, and a UDF's identity includes its fields, so the
@@ -887,7 +988,7 @@ impl LabelCompare {
             // The value arrives as `f64` whatever the kind: seconds for a
             // duration, bytes for a size.
             signature: Signature::exact(
-                vec![labels_type(), DataType::Utf8, DataType::Float64],
+                vec![DataType::Utf8View, DataType::Float64],
                 Volatility::Immutable,
             ),
             name: format!("label_{}_{}", kind.as_str(), compare.as_str()),
@@ -915,39 +1016,21 @@ impl ScalarUDFImpl for LabelCompare {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let ColumnarValue::Scalar(ScalarValue::Utf8(Some(name))) = &args.args[1] else {
-            return Err(DataFusionError::Internal(
-                "a label name must be a string literal".into(),
-            ));
-        };
-        let ColumnarValue::Scalar(ScalarValue::Float64(Some(literal))) = &args.args[2] else {
+        let ColumnarValue::Scalar(ScalarValue::Float64(Some(literal))) = &args.args[1] else {
             return Err(DataFusionError::Internal(
                 "a label filter's value must be a number literal".into(),
             ));
         };
 
-        let labels = args.args[0].to_array(args.number_rows)?;
-        let labels = labels.as_list::<i32>();
-        let entries = labels.values().as_struct();
-        let keys = entries.column(0).as_string_view();
-        let values = entries.column(1).as_string_view();
-        let offsets = labels.value_offsets();
+        let values = args.args[0].to_array(args.number_rows)?;
+        let values = values.as_string_view();
 
         let mut kept = BooleanBuilder::with_capacity(args.number_rows);
         for row in 0..args.number_rows {
-            let found = match labels.is_null(row) {
-                true => None,
-                // The last entry wins, as everywhere else.
-                false => (offsets[row] as usize..offsets[row + 1] as usize)
-                    .rev()
-                    .find(|&i| keys.value(i) == name.as_str())
-                    .map(|i| values.value(i)),
-            };
-
-            kept.append_value(match found {
+            kept.append_value(match values.is_null(row) {
                 // Missing: dropped.
-                None => false,
-                Some(text) => match self.kind.read(text) {
+                true => false,
+                false => match self.kind.read(values.value(row)) {
                     // Present but unreadable: kept, as Loki keeps it.
                     None => true,
                     Some(value) => self.compare.satisfied_by(value.partial_cmp(literal)),

@@ -15,8 +15,8 @@ use datafusion::functions::expr_fn::{coalesce, contains, greatest, least, octet_
 use datafusion::functions_aggregate::expr_fn::{avg, count, count_distinct, max, min, sum};
 use datafusion::functions_nested::expr_fn::{array_concat, gen_series};
 use datafusion::logical_expr::{
-    Expr as DfExpr, LogicalPlan, LogicalPlanBuilder, Operator, binary_expr, cast, col, lit, not,
-    try_cast, when,
+    Expr as DfExpr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, binary_expr, cast,
+    col, lit, not, try_cast, when,
 };
 
 use crate::catalog::Catalog;
@@ -29,7 +29,7 @@ use crate::query::{Direction, Query};
 use crate::table::{LABELS, LINE, TIMESTAMP, VALUE, is_label};
 use crate::udf::{
     Compare, Kind, label_bytes, label_compare, label_duration, label_set, label_value,
-    labels_fingerprint, labels_without, logfmt_parse,
+    labels_fingerprint, labels_without, logfmt_field, logfmt_parse,
 };
 
 /// How many series a group holds, which `avg` divides by.
@@ -65,7 +65,8 @@ pub fn plan(catalog: &Catalog, query: &Query) -> Result<LogicalPlan> {
 /// hundred lines" only means anything once the rows are sorted — so the sort
 /// belongs in the plan rather than in whatever consumes it.
 fn plan_log_query(catalog: &Catalog, log_query: &LogQuery, query: &Query) -> Result<LogicalPlan> {
-    let mut builder = log_builder(catalog, log_query)?;
+    // A log query answers with its labels, so its parser stages build the lot.
+    let mut builder = log_builder(catalog, log_query, None)?;
 
     if let Some(predicate) = window_predicate(query.start, query.end)? {
         builder = builder.filter(predicate)?;
@@ -114,46 +115,159 @@ fn window_predicate(
 
 /// Everything a metric query shares with a log query: the scan, the selector and
 /// the pipeline. Hands back the builder so an aggregation can keep building.
-fn log_builder(catalog: &Catalog, log_query: &LogQuery) -> Result<LogicalPlanBuilder> {
+///
+/// `shred` decides what a parser stage produces — see `shredded_labels`. `None`
+/// builds the whole label set; `Some(names)` gives those labels columns of their
+/// own and builds nothing else.
+fn log_builder(
+    catalog: &Catalog,
+    log_query: &LogQuery,
+    shred: Option<&[String]>,
+) -> Result<LogicalPlanBuilder> {
     let mut builder = catalog.scan()?;
 
-    // What a label means is whatever the catalog exposes, so every matcher and
-    // filter below resolves against this schema.
-    let schema = Arc::new(builder.schema().as_ref().clone());
+    // What a label means to a *selector* is whatever the catalog exposes, since
+    // no stage has run yet.
+    let catalog_schema = Arc::new(builder.schema().as_ref().clone());
 
     // A selector is a conjunction, so it collapses into a single `Filter`.
-    if let Some(predicate) = selector_predicate(&log_query.selector, &schema)? {
+    if let Some(predicate) = selector_predicate(&log_query.selector, &catalog_schema)? {
         builder = builder.filter(predicate)?;
     }
+
+    // Where a label that is no column comes from, which a parser stage decides
+    // by running — before one, a line has no labels to read.
+    let mut labels = Labels::Set;
 
     // Each pipeline stage is its own node: order is semantic (§3), and a later
     // `| json` will read the output of the filters above it.
     for stage in &log_query.pipeline {
+        // A filter resolves against what the stages above it produced, which is
+        // how a shredded label reads as a column rather than a list entry.
+        let schema = Arc::new(builder.schema().as_ref().clone());
+
         builder = match stage {
-            Stage::LabelFilter(filter) => builder.filter(label_predicate(filter, &schema)?)?,
+            Stage::LabelFilter(filter) => {
+                builder.filter(label_predicate(filter, &schema, &catalog_schema, labels)?)?
+            }
             Stage::Line(filter) => builder.filter(line_predicate(filter))?,
-            // A parser stage is a `Projection`, not a `Filter`: it rewrites
-            // `labels` and leaves the row count alone.
+            // A parser stage is a `Projection`, not a `Filter`: it writes the
+            // labels it extracted and leaves the row count alone.
             //
-            // `labels` accumulates rather than being replaced, so chained parser
-            // stages each see the previous stage's output — as Loki does. Not yet
-            // implemented: Loki suffixes a colliding key with `_extracted`, so
-            // duplicates currently survive and precedence is undefined.
-            Stage::Logfmt => builder.project(
-                vec![
-                    col(TIMESTAMP),
-                    col(LINE),
-                    array_concat(vec![col(LABELS), logfmt_parse().call(vec![col(LINE)])])
-                        .alias(LABELS),
-                ]
-                .into_iter()
-                .chain(label_columns(&schema))
-                .collect::<Vec<_>>(),
-            )?,
+            // It also settles where a filter above it reads a label: out of the
+            // line, rather than out of the list it just wrote. The optimizer
+            // inlines a projection's expression into a filter above it, so
+            // reading that list costs a second parse of the whole line, where
+            // reading the line costs a parse that keeps one value.
+            //
+            // Not yet implemented: Loki suffixes a colliding key with
+            // `_extracted`, so duplicates currently survive and precedence is
+            // undefined. `labels` accumulates rather than being replaced, so
+            // chained parser stages each see the previous stage's output.
+            Stage::Logfmt => {
+                labels = Labels::Line;
+                match shred {
+                    None => builder.project(
+                        vec![
+                            col(TIMESTAMP),
+                            col(LINE),
+                            array_concat(vec![col(LABELS), logfmt_parse().call(vec![col(LINE)])])
+                                .alias(LABELS),
+                        ]
+                        .into_iter()
+                        .chain(label_columns(&catalog_schema))
+                        .collect::<Vec<_>>(),
+                    )?,
+                    // Shredded: a column per label something *above* the
+                    // pipeline reads, parsed straight out of the line. Every
+                    // other label is work with nowhere to go, so it is never
+                    // built — DuckDB shreds a JSON column the same way, keeping
+                    // the fields a query touches and leaving the rest alone.
+                    //
+                    // A column only for what the plan above needs, for the
+                    // reason above: a label that is both filtered and projected
+                    // would be parsed twice.
+                    Some(names) => {
+                        builder.project(kept_columns(&catalog_schema).into_iter().chain(
+                            names.iter().map(|name| {
+                                logfmt_field()
+                                    .call(vec![col(LINE), lit(name.clone())])
+                                    .alias(name.clone())
+                            }),
+                        ))?
+                    }
+                }
+            }
         };
     }
 
     Ok(builder)
+}
+
+/// Where a label that the catalog does not carry as a column comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Labels {
+    /// The `labels` list, which a parser stage filled with everything it found.
+    Set,
+    /// The line itself, parsed on demand: what a shredded parser stage leaves
+    /// the labels it was not asked to export.
+    Line,
+}
+
+/// What a parser stage should extract, or `None` for the whole label set.
+///
+/// A metric query answers with samples, so the only labels it needs are the ones
+/// it groups by — those become columns, and the rest are never built. Everything
+/// else keeps the set:
+///
+/// - a **log query** answers *with* its labels, so they are part of the result;
+/// - `without (…)` keys on the labels that *remain*, which it cannot know in
+///   advance;
+/// - `avg`, `count`, `min` and `max` identify a series by its full label set.
+fn shredded_labels(
+    log_query: &LogQuery,
+    grouping: Option<&Grouping>,
+    catalog_schema: &DFSchema,
+) -> Option<Vec<String>> {
+    // Nothing to shred: the stage writes `labels` and the planner reads it.
+    if !log_query
+        .pipeline
+        .iter()
+        .any(|stage| matches!(stage, Stage::Logfmt))
+    {
+        return None;
+    }
+
+    let mut names: Vec<String> = match grouping {
+        Some(Grouping::By(by)) => by.clone(),
+        Some(Grouping::Without(_)) => return None,
+        None => Vec::new(),
+    };
+
+    // A label the catalog carries is already a column, so there is nothing to
+    // extract; a label named after one of the fixed columns has nowhere to go, so
+    // the query keeps the list rather than silently losing it.
+    names.retain(|name| !is_label_column(name, catalog_schema));
+    if names.iter().any(|name| !is_label(name)) {
+        return None;
+    }
+
+    names.sort();
+    names.dedup();
+    Some(names)
+}
+
+/// The catalog's own schema, which is what a label means before any stage runs.
+fn catalog_schema(catalog: &Catalog) -> Result<Arc<DFSchema>> {
+    Ok(Arc::new(catalog.scan()?.schema().as_ref().clone()))
+}
+
+/// What every projection in the pipeline carries through unchanged.
+fn kept_columns(catalog_schema: &DFSchema) -> Vec<DfExpr> {
+    [col(TIMESTAMP), col(LINE), col(LABELS)]
+        .into_iter()
+        .chain(label_columns(catalog_schema))
+        .collect()
 }
 
 /// Plans `max(timestamp)` over the catalog.
@@ -373,7 +487,7 @@ fn grouping_keys(grouping: Option<&Grouping>, schema: &DFSchema) -> Vec<DfExpr> 
     match grouping {
         Some(Grouping::By(names)) => names
             .iter()
-            .map(|name| label_expr(name, schema).alias(name))
+            .map(|name| label_expr(name, schema, Labels::Set).alias(name))
             .collect(),
         Some(Grouping::Without(names)) => vec![without_labels(series_labels(schema), names)],
         // No grouping collapses everything into one series.
@@ -419,10 +533,21 @@ fn plan_range_samples(
     let value = range_value(aggregation);
     let sample = range_sample(aggregation, col(VALUE));
 
-    let builder = log_builder(catalog, &aggregation.query)?;
+    let catalog_schema = catalog_schema(catalog)?;
+    let grouping = match group_by {
+        GroupBy::CatalogLabels => None,
+        GroupBy::Grouping(grouping) => grouping,
+    };
+    let shred = shredded_labels(&aggregation.query, grouping, &catalog_schema);
+
+    let builder = log_builder(catalog, &aggregation.query, shred.as_deref())?;
     let schema = Arc::new(builder.schema().as_ref().clone());
     let series: Vec<DfExpr> = match group_by {
-        GroupBy::CatalogLabels => label_columns(&schema),
+        // The catalog's own labels, not the pipeline's: a shredded column is a
+        // column like any other, and taking it as part of the series key would
+        // make `count_over_time({} | logfmt | level="error" [5m])` key on `level`
+        // only because the filter mentioned it.
+        GroupBy::CatalogLabels => label_columns(&catalog_schema),
         GroupBy::Grouping(grouping) => grouping_keys(grouping, &schema),
     };
 
@@ -542,14 +667,18 @@ fn is_label_column(name: &str, schema: &DFSchema) -> bool {
 /// The column form is the one worth having: it sits in a `Filter` above the
 /// scan, so a source can push it down. A `label_value` call is opaque by
 /// comparison and can only run once rows exist.
-fn label_expr(name: &str, schema: &DFSchema) -> DfExpr {
-    match is_label_column(name, schema) {
-        true => col(name),
-        false => label_value().call(vec![col(LABELS), lit(name)]),
+fn label_expr(name: &str, schema: &DFSchema, labels: Labels) -> DfExpr {
+    if is_label_column(name, schema) {
+        return col(name);
+    }
+
+    match labels {
+        Labels::Set => label_value().call(vec![col(LABELS), lit(name)]),
+        Labels::Line => logfmt_field().call(vec![col(LINE), lit(name)]),
     }
 }
 
-/// A label filter reads `labels`, so every variant starts from `label_value`.
+/// A label filter, in the three shapes Loki gives one.
 ///
 /// Loki's semantics here are not uniform, and the difference is deliberate:
 ///
@@ -560,24 +689,36 @@ fn label_expr(name: &str, schema: &DFSchema) -> DfExpr {
 ///   `__error__="LabelFilterErr"` so the user sees the bad data rather than
 ///   silently losing the line. We have no `__error__` label, so such a line is
 ///   kept unflagged: the rows match Loki, the explanation does not.
-fn label_predicate(filter: &LabelFilter, schema: &DFSchema) -> Result<DfExpr> {
-    // A typed comparison against a label that lives in the `labels` list goes
-    // through one UDF call rather than the three-branch `CASE` below. The
-    // optimizer rewrites that `CASE` into boolean logic and duplicates the value
-    // expression; once filter pushdown has inlined `logfmt_parse` into it, every
-    // line is parsed several times per batch.
-    //
-    // A label the catalog materialises as a column has no such problem —
-    // duplicating a column reference costs nothing — so it keeps the `CASE` and
-    // the vectorised kernels that go with it.
-    if !matches!(filter.value, LabelValue::String(_)) && !is_label_column(&filter.label, schema) {
-        return compare_label(filter);
+fn label_predicate(
+    filter: &LabelFilter,
+    schema: &DFSchema,
+    catalog_schema: &DFSchema,
+    labels: Labels,
+) -> Result<DfExpr> {
+    let value = label_expr(&filter.label, schema, labels);
+
+    if let LabelValue::String(text) = &filter.value {
+        return string_label_predicate(value, filter, text);
     }
 
-    let value = label_expr(&filter.label, schema);
+    // A typed comparison on text goes through one UDF call rather than the
+    // three-branch `CASE` below: the optimizer rewrites that `CASE` into boolean
+    // logic and duplicates the value expression, so a label that has to be
+    // *read* — parsed out of a line, or looked up in `labels` — would be read
+    // three times per row.
+    //
+    // A label the catalog materialises as a number is the other way round: the
+    // comparison is a vectorised kernel over a column the source may even push
+    // down, and duplicating a column reference costs nothing.
+    let vectorised = is_label_column(&filter.label, catalog_schema)
+        && value
+            .get_type(catalog_schema)
+            .is_ok_and(|data_type| data_type.is_numeric());
+    if !vectorised {
+        return compare_label(filter, value);
+    }
 
     match &filter.value {
-        LabelValue::String(text) => string_label_predicate(value, filter, text),
         LabelValue::Number(number) => {
             let parsed = try_cast(value.clone(), DataType::Float64);
             numeric_label_predicate(value, parsed, filter, lit(*number))
@@ -596,15 +737,18 @@ fn label_predicate(filter: &LabelFilter, schema: &DFSchema) -> Result<DfExpr> {
             let parsed = label_bytes().call(vec![value.clone()]);
             numeric_label_predicate(value, parsed, filter, lit(*bytes))
         }
+        LabelValue::String(_) => Err(DataFusionError::Internal(
+            "a string label filter is handled above".to_string(),
+        )),
     }
 }
 
-/// One call: the lookup, the parse and the comparison together.
+/// One call: the parse and the comparison together.
 ///
 /// Everything is compared as `f64` — seconds for a duration, bytes for a size —
 /// which is exact for any value a log line realistically carries, and loses
 /// precision only above 2^53 bytes.
-fn compare_label(filter: &LabelFilter) -> Result<DfExpr> {
+fn compare_label(filter: &LabelFilter, value: DfExpr) -> Result<DfExpr> {
     let compare = match filter.op {
         LabelFilterOp::Eq => Compare::Eq,
         LabelFilterOp::Neq => Compare::Neq,
@@ -631,13 +775,9 @@ fn compare_label(filter: &LabelFilter) -> Result<DfExpr> {
         }
     };
 
-    // The kind and the comparison pick the function; only the label and the
-    // value are arguments.
-    Ok(label_compare(kind, compare).call(vec![
-        col(LABELS),
-        lit(filter.label.clone()),
-        lit(literal),
-    ]))
+    // The kind and the comparison pick the function; only the label's text and
+    // the value it is compared against are arguments.
+    Ok(label_compare(kind, compare).call(vec![value, lit(literal)]))
 }
 
 fn string_label_predicate(value: DfExpr, filter: &LabelFilter, text: &str) -> Result<DfExpr> {
@@ -734,7 +874,8 @@ fn plan_vector_aggregation(
     let value = range_value(&aggregation.inner);
     let sample = range_sample(&aggregation.inner, col(VALUE));
 
-    let builder = log_builder(catalog, &aggregation.inner.query)?;
+    // No shredding: the series key is the whole label set.
+    let builder = log_builder(catalog, &aggregation.inner.query, None)?;
     let series = series_labels(builder.schema());
 
     // Per series, inside the window.
@@ -789,7 +930,8 @@ fn plan_counted_series(
 ) -> Result<LogicalPlan> {
     let (start, end) = range_window(&aggregation.inner, query)?;
 
-    let builder = log_builder(catalog, &aggregation.inner.query)?;
+    // No shredding: counting series needs every label, not the grouped ones.
+    let builder = log_builder(catalog, &aggregation.inner.query, None)?;
     let schema = Arc::new(builder.schema().as_ref().clone());
 
     let group = grouping_keys(aggregation.grouping.as_ref(), &schema);
