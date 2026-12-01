@@ -12,7 +12,7 @@ use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::error::{DataFusionError, Result};
 use serde_json::{Value, json};
 
-use crate::table::is_label;
+use crate::table::{LABELS, LINE, TIMESTAMP, VALUE, is_label};
 
 /// Which kind of query produced the rows, which decides the JSON shape: Loki
 /// answers a log query with `streams` and a metric query with `vector`.
@@ -60,7 +60,7 @@ fn label_columns(schema: &Schema) -> Vec<usize> {
 /// Nanoseconds since the epoch from the `timestamp` column of `batch`.
 fn timestamps(batch: &RecordBatch) -> Result<&dyn Array> {
     batch
-        .column_by_name("timestamp")
+        .column_by_name(TIMESTAMP)
         .map(|column| column.as_ref())
         .ok_or_else(|| DataFusionError::Internal("a result has no timestamp column".into()))
 }
@@ -76,7 +76,7 @@ fn labels_of(batch: &RecordBatch, columns: &[usize], row: usize, set: bool) -> R
     let options = FormatOptions::default();
     let mut labels = serde_json::Map::new();
 
-    if set && let Some(entries) = batch.column_by_name("labels") {
+    if set && let Some(entries) = batch.column_by_name(LABELS) {
         let entries = entries.as_list::<i32>();
         if !entries.is_null(row) {
             let entries = entries.value(row);
@@ -137,7 +137,7 @@ fn vector_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
         let columns = label_columns(&batch.schema());
         let instants = timestamps(batch)?.as_primitive::<TimestampNanosecondType>();
         let values = batch
-            .column_by_name("value")
+            .column_by_name(VALUE)
             .ok_or_else(|| DataFusionError::Internal("a sample has no value column".into()))?;
         let values = ArrayFormatter::try_new(values.as_ref(), &options)?;
 
@@ -166,7 +166,7 @@ fn matrix_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
         let columns = label_columns(&batch.schema());
         let instants = timestamps(batch)?.as_primitive::<TimestampNanosecondType>();
         let values = batch
-            .column_by_name("value")
+            .column_by_name(VALUE)
             .ok_or_else(|| DataFusionError::Internal("a sample has no value column".into()))?;
         let values = ArrayFormatter::try_new(values.as_ref(), &options)?;
 
@@ -208,7 +208,7 @@ fn streams_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
         let columns = label_columns(&batch.schema());
         let instants = timestamps(batch)?.as_primitive::<TimestampNanosecondType>();
         let lines = batch
-            .column_by_name("line")
+            .column_by_name(LINE)
             .ok_or_else(|| DataFusionError::Internal("a log result has no line column".into()))?
             .as_string_view();
 
@@ -249,7 +249,7 @@ mod tests {
 
     fn timestamp_field() -> Field {
         Field::new(
-            "timestamp",
+            TIMESTAMP,
             DataType::Timestamp(TimeUnit::Nanosecond, None),
             false,
         )
@@ -267,7 +267,7 @@ mod tests {
             schema(vec![
                 Field::new("filename", DataType::Utf8, false),
                 timestamp_field(),
-                Field::new("value", DataType::Int64, true),
+                Field::new(VALUE, DataType::Int64, true),
             ]),
             vec![
                 Arc::new(StringArray::from(vec!["a.log"])),
@@ -303,7 +303,7 @@ mod tests {
         let batch = RecordBatch::try_new(
             schema(vec![
                 timestamp_field(),
-                Field::new("line", DataType::Utf8View, false),
+                Field::new(LINE, DataType::Utf8View, false),
                 Field::new("filename", DataType::Utf8, false),
             ]),
             vec![

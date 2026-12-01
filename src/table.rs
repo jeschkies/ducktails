@@ -27,7 +27,20 @@ use datafusion_datasource::memory::MemorySourceConfig;
 ///
 /// `value` only appears in a metric result, but it is reserved everywhere so the
 /// planner and the output layer agree on the same set.
-pub const CANONICAL: [&str; 4] = ["timestamp", "line", "labels", "value"];
+pub const CANONICAL: [&str; 4] = [TIMESTAMP, LINE, LABELS, VALUE];
+
+/// Monotonic within a file, and the line's own time when it carries one.
+pub const TIMESTAMP: &str = "timestamp";
+
+/// The raw log line, which line filters apply to.
+pub const LINE: &str = "line";
+
+/// `List<Struct<key, value>>`, written by parser stages and read by label
+/// filters and by grouping.
+pub const LABELS: &str = "labels";
+
+/// The sample a metric query produces, one per series.
+pub const VALUE: &str = "value";
 
 /// Whether a column of that name is a label rather than one of the fixed ones.
 pub fn is_label(name: &str) -> bool {
@@ -58,14 +71,14 @@ pub fn labels_type() -> DataType {
 pub fn log_schema() -> SchemaRef {
     let schema = Schema::new(vec![
         Field::new(
-            "timestamp",
+            TIMESTAMP,
             DataType::Timestamp(TimeUnit::Nanosecond, None),
             false,
         ),
         // `Utf8View`, so a line is a 16-byte view into the file's own bytes
         // rather than a copy of them — see `read_source`.
-        Field::new("line", DataType::Utf8View, false),
-        Field::new("labels", labels_type(), true),
+        Field::new(LINE, DataType::Utf8View, false),
+        Field::new(LABELS, labels_type(), true),
         // `Utf8View` for the same reason as `line`: every row of a file carries
         // the same path, so one block and a view each beats a copy each.
         Field::new("filename", DataType::Utf8View, false),

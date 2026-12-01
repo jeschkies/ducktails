@@ -24,13 +24,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionState;
 use datafusion::logical_expr::{Expr as DfExpr, LogicalPlanBuilder, cast, col, lit};
 
-use crate::table::{LogTable, is_label, labels_type};
-
-/// The columns a catalog must supply itself. Everything else it exposes is a
-/// stream label.
-const TIMESTAMP: &str = "timestamp";
-const LINE: &str = "line";
-const LABELS: &str = "labels";
+use crate::table::{LABELS, LINE, LogTable, TIMESTAMP, is_label, labels_type};
 
 /// A resolved source: a name for `EXPLAIN` output and something to scan.
 pub struct Catalog {

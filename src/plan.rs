@@ -26,23 +26,11 @@ use crate::parser::{
     VectorOp,
 };
 use crate::query::{Direction, Query};
-use crate::table::is_label;
+use crate::table::{LABELS, LINE, TIMESTAMP, VALUE, is_label};
 use crate::udf::{
     label_bytes, label_compare, label_duration, label_set, label_value, labels_fingerprint,
     labels_without, logfmt_parse,
 };
-
-/// The column holding the raw log line — what line filters apply to.
-const LINE: &str = "line";
-
-/// Monotonic line index (§6), carried through projections to preserve order.
-const TIMESTAMP: &str = "timestamp";
-
-/// `List<Struct<key, value>>` — appended to by parser stages, read by label filters.
-const LABELS: &str = "labels";
-
-/// The sample a metric query produces, one per series.
-const VALUE: &str = "value";
 
 /// How many series a group holds, which `avg` divides by.
 const SERIES: &str = "series";

@@ -14,7 +14,7 @@ use ducktails::parser::{Expr, Parser};
 use ducktails::plan::{plan, plan_newest};
 use ducktails::query::{Direction, Query};
 use ducktails::server;
-use ducktails::table::is_label;
+use ducktails::table::{LINE, TIMESTAMP, is_label};
 use ducktails::units::parse_duration;
 
 /// Like DuckDB but for logs.
@@ -167,7 +167,7 @@ async fn run(
                 .collect();
 
             // Then by instant, so a matrix reads in time order within a series.
-            let order: Vec<_> = series.into_iter().chain([col("timestamp")]).collect();
+            let order: Vec<_> = series.into_iter().chain([col(TIMESTAMP)]).collect();
             frame.sort_by(order)?.collect().await?
         }
         ResultKind::Logs => {
@@ -176,7 +176,7 @@ async fn run(
             match args.output {
                 // A table of log lines is read by a person, and a column of
                 // identical paths beside every line is just noise.
-                Output::Table => frame.select_columns(&["line"])?,
+                Output::Table => frame.select_columns(&[LINE])?,
                 // The JSON shape needs the stream labels and the instant, so it
                 // gets every column.
                 Output::Json => frame,
