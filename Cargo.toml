@@ -32,7 +32,12 @@ tower = { version = "0.5.3", features = ["util"] }
 name = "query"
 harness = false
 
-[profile.release]
-# Symbols, so a heap profile names the allocation sites. Costs binary size, not
-# speed.
+# Symbols, so a heap profile can name the allocation sites.
+#
+# A profile of its own rather than `release`, because the profile is part of
+# cargo's fingerprint: putting `debug` on `release` invalidates every cached
+# release artifact and makes each one slower to build and larger — including the
+# image, which CI builds on every run.
+[profile.profiling]
+inherits = "release"
 debug = 1

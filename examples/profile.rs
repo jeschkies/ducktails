@@ -2,8 +2,10 @@
 //!
 //! The benchmark counts allocations; this names them.
 //!
-//!   cargo run --release --example profile -- '{} | logfmt | duration>10ms'
-//!   cargo run --release --example profile -- 'count_over_time({}[5m])' 1m
+//!   cargo run --profile profiling --example profile -- '{} | logfmt | duration>10ms'
+//!   cargo run --profile profiling --example profile -- 'count_over_time({}[5m])' 1m
+//!
+//! Or `scripts/alloc-flamegraph.sh`, which renders the result.
 //!
 //! Writes `dhat-heap.json`, which DHAT's viewer reads
 //! (<https://nnethercote.github.io/dh_view/dh_view.html>) and

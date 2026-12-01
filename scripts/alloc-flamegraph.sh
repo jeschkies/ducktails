@@ -24,8 +24,10 @@ case $unit in
   *) minwidth=0.1 ;;
 esac
 
-cargo build --release --example profile
-./target/release/examples/profile "$query" $step
+# The `profiling` profile is `release` plus symbols, so dhat can name frames
+# without slowing every other release build down.
+cargo build --profile profiling --example profile
+./target/profiling/examples/profile "$query" $step
 
 # `total` counts everything allocated over the run; `heap-max` would count only
 # what is resident at the high-water mark. The addresses in dhat's frame names
