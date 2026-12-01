@@ -24,3 +24,9 @@ target
 # Added by cargo
 
 /target
+
+# Written by the dhat profiling example.
+dhat-heap.json
+
+# Written by scripts/alloc-flamegraph.sh.
+dhat-*.svg

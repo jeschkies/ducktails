@@ -113,8 +113,8 @@ async fn query_range_answers_a_log_query() {
     assert_eq!(entries, 2, "limit=2: {body}");
 }
 
-/// An instant metric query is answered; a *ranged* one is not, and says so
-/// rather than returning something wrong.
+/// An instant metric query answers with a `vector`, a ranged one with a
+/// `matrix`: a sample per step, and nothing at all where a window was empty.
 #[tokio::test]
 async fn metric_queries_over_an_instant_and_a_range() {
     let (status, body) = request(
@@ -127,14 +127,37 @@ async fn metric_queries_over_an_instant_and_a_range() {
     assert_eq!(body["data"]["resultType"], "vector");
     assert_eq!(body["data"]["result"].as_array().expect("array").len(), 2);
 
-    let (status, message) = request(
+    let (status, body) = request(
         "/loki/api/v1/query_range?query=count_over_time(%7B%7D%5B5m%5D)\
-         &start=2026-11-27T09:00:00Z&end=2026-11-27T10:05:00Z&step=60",
+         &start=2026-11-27T10:00:00Z&end=2026-11-27T10:05:00Z&step=60",
     )
     .await;
 
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert!(message.unwrap_err().contains("step"), "should say why");
+    assert_eq!(status, StatusCode::OK);
+    let body = body.expect("json");
+    assert_eq!(body["data"]["resultType"], "matrix");
+
+    let series = body["data"]["result"].as_array().expect("array");
+    assert_eq!(series.len(), 2, "one per file: {body}");
+
+    // `a.log` holds lines at 10:00, 10:02 and 10:04, so every instant from 10:00
+    // to 10:05 has something in its window: six samples, rising then falling as
+    // the 10:00 line drops out of the last one.
+    let samples: Vec<&str> = series[0]["values"]
+        .as_array()
+        .expect("values")
+        .iter()
+        .map(|sample| sample[1].as_str().expect("a string"))
+        .collect();
+    assert_eq!(samples, ["1", "1", "2", "2", "3", "2"], "got {body}");
+
+    // `b.log` holds one line, at 10:03, so the instants before it have no window
+    // to report on and no sample is invented for them.
+    assert_eq!(
+        series[1]["values"].as_array().expect("values").len(),
+        3,
+        "10:03, 10:04 and 10:05 only: {body}"
+    );
 }
 
 /// A malformed query is a 400 with the parser's own message.

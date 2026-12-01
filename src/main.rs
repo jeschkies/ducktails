@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser as ClapParser, ValueEnum};
@@ -13,6 +15,7 @@ use ducktails::plan::{plan, plan_newest};
 use ducktails::query::{Direction, Query};
 use ducktails::server;
 use ducktails::table::is_label;
+use ducktails::units::parse_duration;
 
 /// Like DuckDB but for logs.
 ///
@@ -62,6 +65,11 @@ struct QueryArgs {
     #[arg(long, visible_alias = "now", value_name = "RFC3339")]
     to: Option<DateTime<Utc>>,
 
+    /// Evaluate a metric query at every step across the window, rather than once
+    /// at `--to`. A duration, or a bare number of seconds
+    #[arg(long, value_name = "DURATION", value_parser = parse_step)]
+    step: Option<Duration>,
+
     /// Maximum number of lines to return
     #[arg(long, default_value_t = 100)]
     limit: usize,
@@ -106,6 +114,15 @@ impl From<Output> for Format {
     }
 }
 
+/// Loki takes a step as a duration or as a bare number of seconds, and so does
+/// this.
+fn parse_step(value: &str) -> Result<Duration, String> {
+    if let Ok(seconds) = value.parse::<f64>() {
+        return Duration::try_from_secs_f64(seconds).map_err(|e| e.to_string());
+    }
+    parse_duration(value).ok_or_else(|| format!("{value:?} is not a duration"))
+}
+
 /// Rejects a FILENAME we already know we cannot use, before anything is opened.
 ///
 /// Runs during argument parsing, so a bad value is reported by clap in the same
@@ -135,7 +152,8 @@ async fn run(
     let frame = ctx.execute_logical_plan(logical_plan).await?;
 
     let results = match kind {
-        ResultKind::Samples => {
+        // Both carry the series as columns, so they order the same way.
+        ResultKind::Samples | ResultKind::Matrix => {
             // Ordered by the series key — whatever this catalog calls its labels
             // — so repeated runs agree. A catalog with none yields one series,
             // and `sort_by` wants at least one expression.
@@ -148,10 +166,9 @@ async fn run(
                 .map(col)
                 .collect();
 
-            match series.is_empty() {
-                true => frame.collect().await?,
-                false => frame.sort_by(series)?.collect().await?,
-            }
+            // Then by instant, so a matrix reads in time order within a series.
+            let order: Vec<_> = series.into_iter().chain([col("timestamp")]).collect();
+            frame.sort_by(order)?.collect().await?
         }
         ResultKind::Logs => {
             // The plan already ordered and cut these, so there is nothing to do
@@ -226,17 +243,19 @@ async fn run_query(args: &QueryArgs) -> Result<()> {
     let ctx = SessionContext::new();
     let catalog = Catalog::open(&args.source, &ctx.state()).await?;
 
-    let kind = match expr {
-        Expr::Log(_) => ResultKind::Logs,
-        Expr::Metric(_) => ResultKind::Samples,
+    let kind = match (&expr, args.step) {
+        (Expr::Log(_), _) => ResultKind::Logs,
+        (Expr::Metric(_), None) => ResultKind::Samples,
+        (Expr::Metric(_), Some(_)) => ResultKind::Matrix,
     };
 
     // Only a metric query needs a concrete instant, and resolving the default
     // reads the data, so it is not worth doing for a log query.
     let end = match (args.to, kind) {
         (Some(to), _) => Some(to),
-        (None, ResultKind::Samples) => Some(newest_timestamp(&ctx, &catalog).await?),
         (None, ResultKind::Logs) => None,
+        // Both metric shapes need a concrete instant to look back from.
+        (None, _) => Some(newest_timestamp(&ctx, &catalog).await?),
     };
 
     let query = Query::new(expr)
@@ -246,7 +265,8 @@ async fn run_query(args: &QueryArgs) -> Result<()> {
         .with_direction(match args.forward {
             true => Direction::Forward,
             false => Direction::Backward,
-        });
+        })
+        .with_step(args.step);
 
     let logical_plan = match plan(&catalog, &query) {
         Ok(logical_plan) => logical_plan,

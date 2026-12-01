@@ -8,6 +8,7 @@
 //! so this module is routing, parameter parsing and error mapping.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Form, Path, Query as UrlQuery, State};
@@ -26,6 +27,7 @@ use crate::output::{ResultKind, json_result};
 use crate::parser::{Expr, Parser};
 use crate::plan::{label_names, plan, plan_label_values};
 use crate::query::{Direction, Query};
+use crate::units::parse_duration;
 
 /// Everything a request needs: one catalog, opened once, and one session.
 ///
@@ -182,14 +184,12 @@ struct InstantParams {
     direction: Option<String>,
 }
 
-/// `/query_range`: a window, and a `step` that only matters once metric queries
-/// are answered over a grid of instants.
+/// `/query_range`: a window, plus the `step` a metric query is evaluated at.
 #[derive(Debug, Deserialize)]
 struct RangeParams {
     query: String,
     start: Option<String>,
     end: Option<String>,
-    #[allow(dead_code)]
     step: Option<String>,
     limit: Option<usize>,
     direction: Option<String>,
@@ -233,33 +233,50 @@ async fn instant_query(State(api): State<Arc<Api>>, params: InstantParams) -> Ap
 async fn range_query(State(api): State<Arc<Api>>, params: RangeParams) -> ApiResult {
     let expr = parse(&params.query)?;
 
-    if matches!(expr, Expr::Metric(_)) {
-        return Err(ApiError(
-            StatusCode::NOT_IMPLEMENTED,
-            "a metric query over a range needs a sample per step, which is not built yet; \
-             use /loki/api/v1/query for a single instant"
-                .to_string(),
-        ));
-    }
-
     // Loki's defaults: the last hour, ending now.
     let end = optional_instant(params.end.as_deref())?.unwrap_or_else(Utc::now);
     let start = optional_instant(params.start.as_deref())?
         .unwrap_or_else(|| end - chrono::Duration::hours(1));
 
+    // A metric query is evaluated at every step across the window; a log query
+    // ignores the step and returns the lines in it.
+    let step = match matches!(expr, Expr::Metric(_)) {
+        true => Some(step(params.step.as_deref())?),
+        false => None,
+    };
+
     let query = Query::new(expr)
         .with_start(Some(start))
         .with_end(Some(end))
         .with_limit(Some(params.limit.unwrap_or(100)))
-        .with_direction(direction(params.direction.as_deref())?);
+        .with_direction(direction(params.direction.as_deref())?)
+        .with_step(step);
 
     answer(&api, query).await
 }
 
+/// Loki takes a step as a duration or as a bare number of seconds, and defaults
+/// it when the caller leaves it out.
+fn step(value: Option<&str>) -> std::result::Result<Duration, ApiError> {
+    let Some(value) = value.filter(|text| !text.is_empty()) else {
+        // Grafana always sends one; this is for a hand-written request.
+        return Ok(Duration::from_secs(60));
+    };
+
+    if let Ok(seconds) = value.parse::<f64>() {
+        return Duration::try_from_secs_f64(seconds)
+            .map_err(|e| ApiError::bad_request(format!("step {value:?}: {e}")));
+    }
+
+    parse_duration(value)
+        .ok_or_else(|| ApiError::bad_request(format!("step {value:?}: not a duration")))
+}
+
 async fn answer(api: &Api, query: Query) -> ApiResult {
-    let kind = match query.expr {
-        Expr::Log(_) => ResultKind::Logs,
-        Expr::Metric(_) => ResultKind::Samples,
+    let kind = match (&query.expr, query.step) {
+        (Expr::Log(_), _) => ResultKind::Logs,
+        (Expr::Metric(_), None) => ResultKind::Samples,
+        (Expr::Metric(_), Some(_)) => ResultKind::Matrix,
     };
 
     let batches = api

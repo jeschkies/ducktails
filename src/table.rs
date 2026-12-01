@@ -6,8 +6,7 @@ use std::{fs::read_to_string, path::PathBuf, sync::Arc};
 use datafusion::{
     arrow::{
         array::{
-            ListBuilder, RecordBatch, StringBuilder, StringViewBuilder, StructBuilder,
-            TimestampNanosecondBuilder,
+            ListBuilder, RecordBatch, StringViewBuilder, StructBuilder, TimestampNanosecondBuilder,
         },
         buffer::Buffer,
         datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit},
@@ -67,7 +66,9 @@ pub fn log_schema() -> SchemaRef {
         // rather than a copy of them — see `read_source`.
         Field::new("line", DataType::Utf8View, false),
         Field::new("labels", labels_type(), true),
-        Field::new("filename", DataType::Utf8, false),
+        // `Utf8View` for the same reason as `line`: every row of a file carries
+        // the same path, so one block and a view each beats a copy each.
+        Field::new("filename", DataType::Utf8View, false),
     ]);
 
     // Wrap in Arc for DataFusion APIs
@@ -98,7 +99,7 @@ pub fn read_source(path: &str) -> Result<RecordBatch> {
     let mut ts_builder = TimestampNanosecondBuilder::new();
     let mut line_builder = StringViewBuilder::new();
     let mut labels_builder = ListBuilder::new(StructBuilder::from_fields(label_fields(), 0));
-    let mut filename_builder = StringBuilder::new();
+    let mut filename_builder = StringViewBuilder::new();
 
     let contents = read_to_string(path)
         .map_err(|e| DataFusionError::from(e).context(format!("reading {path}")))?;
@@ -138,11 +139,18 @@ pub fn read_source(path: &str) -> Result<RecordBatch> {
     // comes back from `append_block` — it is not necessarily 0.
     let block = line_builder.append_block(Buffer::from_vec(contents.into_bytes()));
 
+    // The path, once, as a block of its own; every row then views it. Appending
+    // the path per row would copy it per row, which is what the `take` in a
+    // fan-out then multiplies.
+    let path_block = filename_builder.append_block(Buffer::from(path.as_bytes()));
+    let path_len = u32::try_from(path.len())
+        .map_err(|_| DataFusionError::Execution(format!("the path {path:?} is absurdly long")))?;
+
     for (offset, len, timestamp) in &lines {
         ts_builder.append_value(*timestamp);
         line_builder.try_append_view(block, *offset, *len)?;
         labels_builder.append_null();
-        filename_builder.append_value(path); // TODO: can save memory here
+        filename_builder.try_append_view(path_block, 0, path_len)?;
     }
 
     // Finish array construction and create batch

@@ -19,7 +19,10 @@ use crate::table::is_label;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultKind {
     Logs,
+    /// One sample per series, at a single instant.
     Samples,
+    /// A series of samples per series, which is what a range query answers.
+    Matrix,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,9 +66,28 @@ fn timestamps(batch: &RecordBatch) -> Result<&dyn Array> {
 }
 
 /// One row's labels, as a JSON object.
-fn labels_of(batch: &RecordBatch, columns: &[usize], row: usize) -> Result<Value> {
+///
+/// `set` says whether to read the `labels` column as part of the identity. A
+/// metric result does when it was grouped by a label *set* — which is what
+/// `without (…)` produces, since the labels that remain depend on the data. A
+/// log result carries the pipeline's own labels there and renders only its
+/// columns, which is a gap: Loki puts the post-pipeline labels in `stream`.
+fn labels_of(batch: &RecordBatch, columns: &[usize], row: usize, set: bool) -> Result<Value> {
     let options = FormatOptions::default();
     let mut labels = serde_json::Map::new();
+
+    if set && let Some(entries) = batch.column_by_name("labels") {
+        let entries = entries.as_list::<i32>();
+        if !entries.is_null(row) {
+            let entries = entries.value(row);
+            let entries = entries.as_struct();
+            let keys = entries.column(0).as_string_view();
+            let values = entries.column(1).as_string_view();
+            for i in 0..entries.len() {
+                labels.insert(keys.value(i).to_string(), values.value(i).into());
+            }
+        }
+    }
 
     for &column in columns {
         let array = batch.column(column);
@@ -88,10 +110,12 @@ fn labels_of(batch: &RecordBatch, columns: &[usize], row: usize) -> Result<Value
 pub fn json_result(kind: ResultKind, batches: &[RecordBatch]) -> Result<Value> {
     let result = match kind {
         ResultKind::Samples => vector_result(batches)?,
+        ResultKind::Matrix => matrix_result(batches)?,
         ResultKind::Logs => streams_result(batches)?,
     };
     let result_type = match kind {
         ResultKind::Samples => "vector",
+        ResultKind::Matrix => "matrix",
         ResultKind::Logs => "streams",
     };
 
@@ -119,13 +143,48 @@ fn vector_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
 
         for row in 0..batch.num_rows() {
             samples.push(json!({
-                "metric": labels_of(batch, &columns, row)?,
+                "metric": labels_of(batch, &columns, row, true)?,
                 "value": [seconds(instants.value(row)), values.value(row).to_string()],
             }));
         }
     }
 
     Ok(samples)
+}
+
+/// A range query answers with a series of samples per series, so the rows are
+/// grouped back into the series they belong to — the same shape as `streams`,
+/// with `[seconds, "value"]` pairs instead of lines.
+///
+/// Gaps are gaps: an instant whose window held nothing has no row here, and
+/// nothing is invented to fill it.
+fn matrix_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
+    let options = FormatOptions::default();
+    let mut series: Vec<(Value, Vec<Value>)> = Vec::new();
+
+    for batch in batches {
+        let columns = label_columns(&batch.schema());
+        let instants = timestamps(batch)?.as_primitive::<TimestampNanosecondType>();
+        let values = batch
+            .column_by_name("value")
+            .ok_or_else(|| DataFusionError::Internal("a sample has no value column".into()))?;
+        let values = ArrayFormatter::try_new(values.as_ref(), &options)?;
+
+        for row in 0..batch.num_rows() {
+            let labels = labels_of(batch, &columns, row, true)?;
+            let sample = json!([seconds(instants.value(row)), values.value(row).to_string()]);
+
+            match series.iter_mut().find(|(metric, _)| *metric == labels) {
+                Some((_, samples)) => samples.push(sample),
+                None => series.push((labels, vec![sample])),
+            }
+        }
+    }
+
+    Ok(series
+        .into_iter()
+        .map(|(metric, values)| json!({ "metric": metric, "values": values }))
+        .collect())
 }
 
 /// Prometheus renders a whole second as an integer and anything finer as a
@@ -154,7 +213,7 @@ fn streams_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
             .as_string_view();
 
         for row in 0..batch.num_rows() {
-            let labels = labels_of(batch, &columns, row)?;
+            let labels = labels_of(batch, &columns, row, false)?;
             let entry = json!([instants.value(row).to_string(), lines.value(row)]);
 
             match streams.iter_mut().find(|(stream, _)| *stream == labels) {

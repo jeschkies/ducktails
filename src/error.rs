@@ -8,6 +8,7 @@ pub enum ParseError {
     UnexpectedEOL,
     UnknownFunction(String),
     UnknownParser(String),
+    GroupingTwice,
     Unsupported,
 }
 
@@ -21,6 +22,9 @@ impl fmt::Display for ParseError {
             ParseError::UnexpectedEOL => write!(f, "Unexpected end of line"),
             ParseError::UnknownFunction(name) => write!(f, "Unknown function: {name}"),
             ParseError::UnknownParser(name) => write!(f, "Unknown pipeline stage: {name}"),
+            ParseError::GroupingTwice => {
+                write!(f, "Grouping given both before and after the expression")
+            }
             ParseError::Unsupported => write!(f, "Unsupported"),
         }
     }

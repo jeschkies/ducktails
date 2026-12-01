@@ -77,10 +77,10 @@ Syntax:
 
 Log range aggregations:
 
-- [x] `count_over_time`, `rate`, `bytes_over_time`, `bytes_rate`, as instant
-      queries over `(now - range, now]`, one sample per `filename`
-- [ ] `absent_over_time` — needs "no rows yields 1", which an aggregate cannot
-      produce without a grid of instants
+- [x] `count_over_time`, `rate`, `bytes_over_time`, `bytes_rate`, over
+      `(now - range, now]`, as an instant or at every step across a window
+- [ ] `absent_over_time` — the one function that has to invent a sample where a
+      window held nothing, which is the opposite of what everything else does
 
 Unwrapped range aggregations:
 
@@ -91,9 +91,13 @@ Unwrapped range aggregations:
 
 Aggregation operators:
 
-- [ ] `sum`, `avg`, `min`, `max`, `count`, `stddev`, `stdvar`
-- [ ] `topk`, `bottomk`, `approx_topk`, `sort`, `sort_desc`
-- [ ] `by` and `without` grouping
+- [x] `sum`, `avg`, `min`, `max`, `count`
+- [ ] `stddev`, `stdvar`
+- [ ] `topk`, `bottomk`, `approx_topk`, `sort`, `sort_desc` — these need an
+      ordering and a cut per instant, which is a different shape from the rest
+- [x] `by` and `without` grouping. `by` names its labels, so each becomes a
+      column; `without` cannot, so the series is keyed on the label set with
+      those names removed and the output renders it from there.
 
 Operators and literals:
 
@@ -113,8 +117,10 @@ Operators and literals:
       store.
 - [x] `limit` and direction, defaulting to Loki's 100 and backward. A log query
       is ordered by the plan, since "the newest hundred lines" needs it.
-- [ ] Range queries: `--from`/`--to`/`--step` over a grid of instants. Sliding
-      windows are the hard part — overlapping windows are not a `GROUP BY`
+- [x] Range queries: `--from`/`--to`/`--step` over a grid of instants. Each row
+      computes which instants' windows cover it and the aggregate keys on that,
+      so overlapping windows need no `GROUP BY` trickery and an empty window
+      yields no sample, as in Loki. Capped at Loki's 11,000 points.
 - [ ] Step and interval for range queries
 
 ### Server mode
@@ -126,8 +132,7 @@ would let it stand in for a querier.
 - [x] `/ready`, `/status/buildinfo`, `/labels`, `/label/{name}/values`
 - [x] `/query` and `/query_range` for log queries — `streams`, which the output
       layer already emits. GET and form POST, since Grafana sends both.
-- [ ] `/query_range` for metric queries, which needs `matrix` and a grid of
-      instants, and is what motivates `sum by`/`without`
+- [x] `/query_range` for metric queries: `matrix`, a sample per step
 - [x] A distroless image (`gcr.io/distroless/cc-debian12`) and a compose
       environment with Grafana, a log generator and the datasource provisioned
 - [ ] The gRPC querier protocol: `SchedulerForQuerier.QuerierLoop`, typed
@@ -209,6 +214,24 @@ queried at once, exposing `catalog` as an ordinary column to *filter* on is fine
 choosing the source with the selector is what is not.
 
 ### Performance, once correctness is there
+
+Measured, not guessed: `benches/query.rs` reports allocations beside timings, and
+`scripts/alloc-flamegraph.sh` attributes them. Note which of the two a change is
+meant to move — the allocation *count* is dominated by planning (thousands of
+23–90 byte `Expr` nodes), while the *bytes* are a handful of multi-kilobyte Arrow
+buffers, and the two barely overlap.
+
+- [ ] Every label operation is row-at-a-time, because `List<Struct<key, value>>`
+      can only be read per row: `label_value`, `label_set`, `labels_fingerprint`,
+      `labels_without`, `label_compare` and the duration and byte parsers all
+      loop. Promoting labels to *columns* as early as possible — which
+      `label_expr` already prefers when a column exists — would turn five of
+      those into Arrow kernels for the common query. This buys CPU, not memory:
+      the loops themselves barely allocate.
+- [ ] The parses that remain are inherently scalar (a logfmt line, a Go
+      duration), so the lever there is avoiding re-work rather than
+      vectorising — `label_compare` already fuses lookup, parse and compare into
+      one pass, and real logs repeat a handful of distinct duration strings.
 
 - [ ] `label_duration` re-parses per row, so `| duration>10ms` costs about twice
       `| status>=500`, which uses a vectorized `try_cast`

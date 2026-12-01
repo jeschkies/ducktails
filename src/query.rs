@@ -6,6 +6,8 @@
 //! `end` is both the end of the window and the instant a range selector looks
 //! back from.
 
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 
 use crate::parser::Expr;
@@ -35,6 +37,9 @@ pub struct Query {
     /// Loki's default of 100, the same way `logcli` applies its own.
     pub limit: Option<usize>,
     pub direction: Direction,
+    /// How often to evaluate a metric query between `start` and `end`. `None`
+    /// evaluates it once, at `end` — Loki's instant query against its ranged one.
+    pub step: Option<Duration>,
 }
 
 impl Query {
@@ -46,6 +51,7 @@ impl Query {
             end: None,
             limit: None,
             direction: Direction::default(),
+            step: None,
         }
     }
 
@@ -69,6 +75,11 @@ impl Query {
 
     pub fn with_direction(mut self, direction: Direction) -> Self {
         self.direction = direction;
+        self
+    }
+
+    pub fn with_step(mut self, step: Option<Duration>) -> Self {
+        self.step = step;
         self
     }
 }
