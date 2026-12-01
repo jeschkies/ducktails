@@ -8,9 +8,12 @@
 name: ducktails
 
 services:
-  # A line a second, so Explore has something moving to look at. Every tenth is
-  # an error, which gives `|= "error"` and `| logfmt | level="error"` something
-  # to find.
+  # A line a second, so Explore has something moving to look at.
+  #
+  # The values vary so that grouping has something to group by: three services,
+  # four statuses, and a level that follows the status. `msg` and `duration`
+  # vary too, which is what makes a bare `count_over_time` fan out into a series
+  # per line and `sum by (service)` the query worth writing.
   loggen:
     image: busybox:1.37
     volumes:
@@ -22,9 +25,30 @@ services:
         i=0
         while :; do
           i=$$((i + 1))
-          if [ $$((i % 10)) -eq 0 ]; then level=error; else level=info; fi
-          printf '%s level=%s msg="request completed" service=api status=200 duration=12ms\n' \
-            "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$level" >> /logs/app.log
+
+          case $$((i % 3)) in
+            0) service=api ;;
+            1) service=worker ;;
+            2) service=web ;;
+          esac
+
+          case $$((i % 10)) in
+            0) level=error; status=500 ;;
+            3) level=warn;  status=404 ;;
+            7) level=info;  status=301 ;;
+            *) level=info;  status=200 ;;
+          esac
+
+          case $$((i % 4)) in
+            0) msg="request completed" ;;
+            1) msg="cache miss" ;;
+            2) msg="upstream answered" ;;
+            3) msg="handler finished" ;;
+          esac
+
+          printf '%s level=%s service=%s status=%s duration=%sms msg="%s"\n' \
+            "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$level" "$$service" "$$status" \
+            "$$((i % 47 + 3))" "$$msg" >> /logs/app.log
           sleep 1
         done
 
