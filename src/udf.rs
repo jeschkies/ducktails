@@ -785,7 +785,7 @@ impl ScalarUDFImpl for LabelsFingerprint {
     }
 }
 
-/// `label_compare(labels, name, kind, op, value) -> Boolean`.
+/// `label_<kind>_<op>(labels, name, value) -> Boolean`.
 ///
 /// A typed label filter in one call: look the label up, read it as a number, a
 /// duration or a byte size, and compare.
@@ -794,6 +794,11 @@ impl ScalarUDFImpl for LabelsFingerprint {
 /// that `CASE` into boolean logic and duplicates the value expression — which,
 /// once filter pushdown inlines `logfmt_parse` into it, means parsing every line
 /// several times per batch.
+///
+/// The kind and the comparison are the *function*, not arguments to it: the
+/// planner knows both, and a UDF's identity includes its fields, so the
+/// optimizer treats `>=` and `<` as different functions and cannot conflate
+/// them. They appear in the name so a plan still says what it is doing.
 ///
 /// Loki's semantics, all three cases:
 ///
@@ -804,50 +809,31 @@ impl ScalarUDFImpl for LabelsFingerprint {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct LabelCompare {
     signature: Signature,
-}
-
-impl LabelCompare {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::variadic_any(Volatility::Immutable),
-        }
-    }
-}
-
-impl Default for LabelCompare {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub fn label_compare() -> ScalarUDF {
-    ScalarUDF::from(LabelCompare::new())
+    name: String,
+    kind: Kind,
+    compare: Compare,
 }
 
 /// How to read a label's text before comparing it.
-enum Kind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
     Number,
     Duration,
     Bytes,
 }
 
 impl Kind {
-    fn parse(name: &str) -> Result<Self> {
-        Ok(match name {
-            "number" => Kind::Number,
-            "duration" => Kind::Duration,
-            "bytes" => Kind::Bytes,
-            other => {
-                return Err(DataFusionError::Internal(format!(
-                    "label_compare: unknown value kind {other:?}"
-                )));
-            }
-        })
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Number => "number",
+            Kind::Duration => "duration",
+            Kind::Bytes => "bytes",
+        }
     }
 
     /// The label's text as a number on the same scale as the literal: seconds
     /// for a duration, bytes for a size.
-    fn read(&self, text: &str) -> Option<f64> {
+    fn read(self, text: &str) -> Option<f64> {
         match self {
             Kind::Number => text.parse().ok(),
             Kind::Duration => parse_duration(text).map(|d| d.as_secs_f64()),
@@ -856,18 +842,68 @@ impl Kind {
     }
 }
 
-fn scalar_text(value: &ColumnarValue, what: &str) -> Result<String> {
-    match value {
-        ColumnarValue::Scalar(ScalarValue::Utf8(Some(text))) => Ok(text.clone()),
-        _ => Err(DataFusionError::Internal(format!(
-            "label_compare: {what} must be a string literal"
-        ))),
+/// Which comparison to make. A narrowed `LabelFilterOp`: the orderings are the
+/// only operators that reach here, the string ones having been handled above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Compare {
+    Eq,
+    Neq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl Compare {
+    fn as_str(self) -> &'static str {
+        match self {
+            Compare::Eq => "eq",
+            Compare::Neq => "ne",
+            Compare::Gt => "gt",
+            Compare::Gte => "ge",
+            Compare::Lt => "lt",
+            Compare::Lte => "le",
+        }
     }
+
+    /// Whether an ordering satisfies this comparison. `None` — which only a NaN
+    /// produces — satisfies nothing, as it does in Go.
+    fn satisfied_by(self, ordering: Option<Ordering>) -> bool {
+        matches!(
+            (self, ordering),
+            (Compare::Eq, Some(Ordering::Equal))
+                | (Compare::Neq, Some(Ordering::Less | Ordering::Greater))
+                | (Compare::Gt, Some(Ordering::Greater))
+                | (Compare::Gte, Some(Ordering::Greater | Ordering::Equal))
+                | (Compare::Lt, Some(Ordering::Less))
+                | (Compare::Lte, Some(Ordering::Less | Ordering::Equal))
+        )
+    }
+}
+
+impl LabelCompare {
+    pub fn new(kind: Kind, compare: Compare) -> Self {
+        Self {
+            // The value arrives as `f64` whatever the kind: seconds for a
+            // duration, bytes for a size.
+            signature: Signature::exact(
+                vec![labels_type(), DataType::Utf8, DataType::Float64],
+                Volatility::Immutable,
+            ),
+            name: format!("label_{}_{}", kind.as_str(), compare.as_str()),
+            kind,
+            compare,
+        }
+    }
+}
+
+pub fn label_compare(kind: Kind, compare: Compare) -> ScalarUDF {
+    ScalarUDF::from(LabelCompare::new(kind, compare))
 }
 
 impl ScalarUDFImpl for LabelCompare {
     fn name(&self) -> &str {
-        "label_compare"
+        &self.name
     }
 
     fn signature(&self) -> &Signature {
@@ -879,28 +915,15 @@ impl ScalarUDFImpl for LabelCompare {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        if args.args.len() != 5 {
+        let ColumnarValue::Scalar(ScalarValue::Utf8(Some(name))) = &args.args[1] else {
             return Err(DataFusionError::Internal(
-                "label_compare takes labels, name, kind, op and a value".into(),
+                "a label name must be a string literal".into(),
             ));
-        }
-        let name = scalar_text(&args.args[1], "the label name")?;
-        let kind = Kind::parse(&scalar_text(&args.args[2], "the value kind")?)?;
-        let op = scalar_text(&args.args[3], "the operator")?;
-        let literal = match &args.args[4] {
-            ColumnarValue::Scalar(scalar) => match scalar.cast_to(&DataType::Float64)? {
-                ScalarValue::Float64(Some(value)) => value,
-                _ => {
-                    return Err(DataFusionError::Internal(
-                        "label_compare: the value is not a number".into(),
-                    ));
-                }
-            },
-            _ => {
-                return Err(DataFusionError::Internal(
-                    "label_compare: the value must be a literal".into(),
-                ));
-            }
+        };
+        let ColumnarValue::Scalar(ScalarValue::Float64(Some(literal))) = &args.args[2] else {
+            return Err(DataFusionError::Internal(
+                "a label filter's value must be a number literal".into(),
+            ));
         };
 
         let labels = args.args[0].to_array(args.number_rows)?;
@@ -917,25 +940,17 @@ impl ScalarUDFImpl for LabelCompare {
                 // The last entry wins, as everywhere else.
                 false => (offsets[row] as usize..offsets[row + 1] as usize)
                     .rev()
-                    .find(|&i| keys.value(i) == name)
+                    .find(|&i| keys.value(i) == name.as_str())
                     .map(|i| values.value(i)),
             };
 
             kept.append_value(match found {
                 // Missing: dropped.
                 None => false,
-                Some(text) => match kind.read(text) {
+                Some(text) => match self.kind.read(text) {
                     // Present but unreadable: kept, as Loki keeps it.
                     None => true,
-                    Some(value) => matches!(
-                        (op.as_str(), value.partial_cmp(&literal)),
-                        ("=", Some(Ordering::Equal))
-                            | ("!=", Some(Ordering::Less | Ordering::Greater))
-                            | (">", Some(Ordering::Greater))
-                            | (">=", Some(Ordering::Greater | Ordering::Equal))
-                            | ("<", Some(Ordering::Less))
-                            | ("<=", Some(Ordering::Less | Ordering::Equal))
-                    ),
+                    Some(value) => self.compare.satisfied_by(value.partial_cmp(literal)),
                 },
             });
         }

@@ -28,8 +28,8 @@ use crate::parser::{
 use crate::query::{Direction, Query};
 use crate::table::{LABELS, LINE, TIMESTAMP, VALUE, is_label};
 use crate::udf::{
-    label_bytes, label_compare, label_duration, label_set, label_value, labels_fingerprint,
-    labels_without, logfmt_parse,
+    Compare, Kind, label_bytes, label_compare, label_duration, label_set, label_value,
+    labels_fingerprint, labels_without, logfmt_parse,
 };
 
 /// How many series a group holds, which `avg` divides by.
@@ -599,19 +599,19 @@ fn label_predicate(filter: &LabelFilter, schema: &DFSchema) -> Result<DfExpr> {
     }
 }
 
-/// One `label_compare` call: the lookup, the parse and the comparison together.
+/// One call: the lookup, the parse and the comparison together.
 ///
 /// Everything is compared as `f64` — seconds for a duration, bytes for a size —
 /// which is exact for any value a log line realistically carries, and loses
 /// precision only above 2^53 bytes.
 fn compare_label(filter: &LabelFilter) -> Result<DfExpr> {
-    let op = match filter.op {
-        LabelFilterOp::Eq => "=",
-        LabelFilterOp::Neq => "!=",
-        LabelFilterOp::Gt => ">",
-        LabelFilterOp::Gte => ">=",
-        LabelFilterOp::Lt => "<",
-        LabelFilterOp::Lte => "<=",
+    let compare = match filter.op {
+        LabelFilterOp::Eq => Compare::Eq,
+        LabelFilterOp::Neq => Compare::Neq,
+        LabelFilterOp::Gt => Compare::Gt,
+        LabelFilterOp::Gte => Compare::Gte,
+        LabelFilterOp::Lt => Compare::Lt,
+        LabelFilterOp::Lte => Compare::Lte,
         op => {
             return Err(DataFusionError::Plan(format!(
                 "label filter on {:?}: {op:?} needs a string on the right",
@@ -621,9 +621,9 @@ fn compare_label(filter: &LabelFilter) -> Result<DfExpr> {
     };
 
     let (kind, literal) = match &filter.value {
-        LabelValue::Number(number) => ("number", *number),
-        LabelValue::Duration(duration) => ("duration", duration.as_secs_f64()),
-        LabelValue::Bytes(bytes) => ("bytes", *bytes as f64),
+        LabelValue::Number(number) => (Kind::Number, *number),
+        LabelValue::Duration(duration) => (Kind::Duration, duration.as_secs_f64()),
+        LabelValue::Bytes(bytes) => (Kind::Bytes, *bytes as f64),
         LabelValue::String(_) => {
             return Err(DataFusionError::Internal(
                 "a string label filter does not compare numerically".to_string(),
@@ -631,11 +631,11 @@ fn compare_label(filter: &LabelFilter) -> Result<DfExpr> {
         }
     };
 
-    Ok(label_compare().call(vec![
+    // The kind and the comparison pick the function; only the label and the
+    // value are arguments.
+    Ok(label_compare(kind, compare).call(vec![
         col(LABELS),
         lit(filter.label.clone()),
-        lit(kind),
-        lit(op),
         lit(literal),
     ]))
 }
