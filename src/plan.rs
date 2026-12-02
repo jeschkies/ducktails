@@ -28,8 +28,8 @@ use crate::parser::{
 use crate::query::{Direction, Query};
 use crate::table::{LABELS, LINE, TIMESTAMP, VALUE, is_label};
 use crate::udf::{
-    Compare, Kind, label_bytes, label_compare, label_duration, label_set, label_value,
-    labels_fingerprint, labels_without, logfmt_field, logfmt_parse,
+    Compare, Kind, label_compare, label_set, label_value, labels_fingerprint, labels_without,
+    logfmt_field, logfmt_parse,
 };
 
 /// How many series a group holds, which `avg` divides by.
@@ -701,45 +701,23 @@ fn label_predicate(
         return string_label_predicate(value, filter, text);
     }
 
-    // A typed comparison on text goes through one UDF call rather than the
-    // three-branch `CASE` below: the optimizer rewrites that `CASE` into boolean
-    // logic and duplicates the value expression, so a label that has to be
-    // *read* — parsed out of a line, or looked up in `labels` — would be read
-    // three times per row.
+    // A plain number against a label the catalog materialises as one is the only
+    // typed filter the engine can answer with its own kernels: the comparison is
+    // vectorised, and a source may even push it down.
     //
-    // A label the catalog materialises as a number is the other way round: the
-    // comparison is a vectorised kernel over a column the source may even push
-    // down, and duplicating a column reference costs nothing.
-    let vectorised = is_label_column(&filter.label, catalog_schema)
+    // Everything else needs the label *read* — parsed out of a line, looked up
+    // in `labels`, or parsed as a duration or a byte size — and the comparison
+    // does that itself, in one call. The `CASE` below cannot: the optimizer
+    // rewrites it into boolean logic and duplicates the value expression, so the
+    // label would be read three times per row.
+    let numeric_column = is_label_column(&filter.label, catalog_schema)
         && value
             .get_type(catalog_schema)
             .is_ok_and(|data_type| data_type.is_numeric());
-    if !vectorised {
-        return compare_label(filter, value);
-    }
 
-    match &filter.value {
-        LabelValue::Number(number) => {
-            let parsed = try_cast(value.clone(), DataType::Float64);
-            numeric_label_predicate(value, parsed, filter, lit(*number))
-        }
-        LabelValue::Duration(duration) => {
-            let nanos = i64::try_from(duration.as_nanos()).map_err(|_| {
-                DataFusionError::Plan(format!(
-                    "label filter on {:?}: {duration:?} is too long to compare",
-                    filter.label
-                ))
-            })?;
-            let parsed = label_duration().call(vec![value.clone()]);
-            numeric_label_predicate(value, parsed, filter, lit(nanos))
-        }
-        LabelValue::Bytes(bytes) => {
-            let parsed = label_bytes().call(vec![value.clone()]);
-            numeric_label_predicate(value, parsed, filter, lit(*bytes))
-        }
-        LabelValue::String(_) => Err(DataFusionError::Internal(
-            "a string label filter is handled above".to_string(),
-        )),
+    match (&filter.value, numeric_column) {
+        (LabelValue::Number(number), true) => numeric_label_predicate(value, filter, lit(*number)),
+        _ => compare_label(filter, value),
     }
 }
 
@@ -802,14 +780,13 @@ fn string_label_predicate(value: DfExpr, filter: &LabelFilter, text: &str) -> Re
     })
 }
 
-/// The three-way outcome a numeric, duration or bytes filter has: `value` tells
-/// absent from present, `parsed` tells parsed from unparseable.
-fn numeric_label_predicate(
-    value: DfExpr,
-    parsed: DfExpr,
-    filter: &LabelFilter,
-    literal: DfExpr,
-) -> Result<DfExpr> {
+/// The three-way outcome a typed filter has, over a column the engine can read
+/// without parsing: `value` tells absent from present, the cast tells a number
+/// from something that is not one.
+///
+/// Duplicating `value` is what the `CASE` costs, which is why only a column
+/// comes here — a column reference duplicates for free.
+fn numeric_label_predicate(value: DfExpr, filter: &LabelFilter, literal: DfExpr) -> Result<DfExpr> {
     let op = match filter.op {
         LabelFilterOp::Eq => Operator::Eq,
         LabelFilterOp::Neq => Operator::NotEq,
@@ -824,6 +801,8 @@ fn numeric_label_predicate(
             )));
         }
     };
+
+    let parsed = try_cast(value.clone(), DataType::Float64);
 
     when(value.is_null(), lit(false))
         .when(parsed.clone().is_null(), lit(true))

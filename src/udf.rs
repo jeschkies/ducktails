@@ -10,8 +10,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BooleanBuilder, ByteView, Int64Builder, ListBuilder,
-    MAX_INLINE_VIEW_LEN, StringViewBuilder, StructBuilder, UInt32Builder, UInt64Builder,
+    Array, ArrayRef, AsArray, BooleanBuilder, ByteView, ListBuilder, MAX_INLINE_VIEW_LEN,
+    StringViewBuilder, StructBuilder, UInt32Builder, UInt64Builder,
 };
 use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::DataType;
@@ -561,117 +561,6 @@ impl ScalarUDFImpl for LabelValue {
             &matches.finish(),
             None,
         )?))
-    }
-}
-
-/// `label_duration(value) -> Int64`, nanoseconds, NULL when `value` is not a
-/// duration.
-///
-/// NULL rather than an error because "present but unparseable" is a case the
-/// filter has to act on, not fail on — see `label_predicate` in `plan.rs`.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct LabelDuration {
-    signature: Signature,
-}
-
-impl LabelDuration {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::exact(vec![DataType::Utf8View], Volatility::Immutable),
-        }
-    }
-}
-
-impl Default for LabelDuration {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub fn label_duration() -> ScalarUDF {
-    ScalarUDF::from(LabelDuration::new())
-}
-
-impl ScalarUDFImpl for LabelDuration {
-    fn name(&self) -> &str {
-        "label_duration"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Int64)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let values = args.args[0].to_array(args.number_rows)?;
-        let values = values.as_string_view();
-
-        let mut nanos = Int64Builder::with_capacity(values.len());
-        for i in 0..values.len() {
-            let parsed = (!values.is_null(i))
-                .then(|| parse_duration(values.value(i)))
-                .flatten()
-                .and_then(|d| i64::try_from(d.as_nanos()).ok());
-            nanos.append_option(parsed);
-        }
-
-        Ok(ColumnarValue::Array(Arc::new(nanos.finish()) as ArrayRef))
-    }
-}
-
-/// `label_bytes(value) -> UInt64`, NULL when `value` is not a byte size.
-#[derive(Debug, PartialEq, Eq, Hash)]
-pub struct LabelBytes {
-    signature: Signature,
-}
-
-impl LabelBytes {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::exact(vec![DataType::Utf8View], Volatility::Immutable),
-        }
-    }
-}
-
-impl Default for LabelBytes {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub fn label_bytes() -> ScalarUDF {
-    ScalarUDF::from(LabelBytes::new())
-}
-
-impl ScalarUDFImpl for LabelBytes {
-    fn name(&self) -> &str {
-        "label_bytes"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
-        Ok(DataType::UInt64)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let values = args.args[0].to_array(args.number_rows)?;
-        let values = values.as_string_view();
-
-        let mut sizes = UInt64Builder::with_capacity(values.len());
-        for i in 0..values.len() {
-            let parsed = (!values.is_null(i))
-                .then(|| parse_bytes(values.value(i)))
-                .flatten();
-            sizes.append_option(parsed);
-        }
-
-        Ok(ColumnarValue::Array(Arc::new(sizes.finish()) as ArrayRef))
     }
 }
 
