@@ -8,37 +8,39 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use datafusion::arrow::datatypes::DataType;
-use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::common::{DFSchema, ScalarValue, UnnestOptions};
 use datafusion::error::{DataFusionError, Result};
-use datafusion::functions::expr_fn::{coalesce, contains, octet_length};
-use datafusion::functions_aggregate::expr_fn::{count, max, sum};
-use datafusion::functions_nested::expr_fn::array_concat;
+use datafusion::functions::expr_fn::{coalesce, contains, greatest, least, octet_length};
+use datafusion::functions_aggregate::expr_fn::{avg, count, count_distinct, max, min, sum};
+use datafusion::functions_nested::expr_fn::{array_concat, gen_series};
 use datafusion::logical_expr::{
-    Expr as DfExpr, LogicalPlan, LogicalPlanBuilder, Operator, binary_expr, col, lit, not,
+    Expr as DfExpr, LogicalPlan, LogicalPlanBuilder, Operator, binary_expr, cast, col, lit, not,
     try_cast, when,
 };
 
 use crate::catalog::Catalog;
 use crate::parser::{
-    Expr, LabelFilter, LabelFilterOp, LabelValue, LineFilter, LineFilterOp, LogQuery, MatchOp,
-    Matcher, RangeAggregation, RangeOp, Selector, Stage,
+    Expr, Grouping, LabelFilter, LabelFilterOp, LabelValue, LineFilter, LineFilterOp, LogQuery,
+    MatchOp, Matcher, MetricQuery, RangeAggregation, RangeOp, Selector, Stage, VectorAggregation,
+    VectorOp,
 };
 use crate::query::{Direction, Query};
-use crate::table::is_label;
-use crate::udf::{label_bytes, label_duration, label_value, logfmt_parse};
+use crate::table::{LABELS, LINE, TIMESTAMP, VALUE, is_label};
+use crate::udf::{
+    Compare, Kind, label_bytes, label_compare, label_duration, label_set, label_value,
+    labels_fingerprint, labels_without, logfmt_parse,
+};
 
-/// The column holding the raw log line — what line filters apply to.
-const LINE: &str = "line";
+/// How many series a group holds, which `avg` divides by.
+const SERIES: &str = "series";
 
-/// Monotonic line index (§6), carried through projections to preserve order.
-const TIMESTAMP: &str = "timestamp";
+/// The instants a row falls within, and one of them once unnested.
+const INSTANTS: &str = "instants";
 
-/// `List<Struct<key, value>>` — appended to by parser stages, read by label filters.
-const LABELS: &str = "labels";
-
-/// The sample a metric query produces, one per series.
-const VALUE: &str = "value";
+/// Loki caps how many points a range query may produce, and so does this: a
+/// one-second step across a month is a mistake, not a query.
+const MAX_POINTS: i64 = 11_000;
 
 /// Plans `query` over the files matched by the `source` glob.
 ///
@@ -47,7 +49,12 @@ const VALUE: &str = "value";
 pub fn plan(catalog: &Catalog, query: &Query) -> Result<LogicalPlan> {
     match &query.expr {
         Expr::Log(log_query) => plan_log_query(catalog, log_query, query),
-        Expr::Metric(aggregation) => plan_range_aggregation(catalog, aggregation, query),
+        Expr::Metric(MetricQuery::Range(aggregation)) => {
+            plan_range_aggregation(catalog, aggregation, query)
+        }
+        Expr::Metric(MetricQuery::Vector(aggregation)) => {
+            plan_vector_aggregation(catalog, aggregation, query)
+        }
     }
 }
 
@@ -207,29 +214,107 @@ pub fn plan_label_values(
         .build()
 }
 
+/// A row's series identity: every label it carries, in canonical form.
+///
+/// One expression covering both places a label can live, so everything above it
+/// — grouping, output — sees a single label set rather than a column here and a
+/// list entry there.
+fn series_labels(schema: &DFSchema) -> DfExpr {
+    let mut args = vec![col(LABELS)];
+    for label in label_columns(schema) {
+        let name = label.schema_name().to_string();
+        // Cast, so a catalog whose label column is `Utf8` — a Parquet table, say
+        // — needs no special case inside the UDF.
+        args.push(lit(name));
+        args.push(cast(label, DataType::Utf8View));
+    }
+    label_set().call(args)
+}
+
+/// The instants a range query is evaluated at: `start`, `start + step`, … up to
+/// `end`, in nanoseconds.
+struct Grid {
+    start: i64,
+    /// The last instant on the grid, which is `end` only when the step divides
+    /// the window evenly.
+    last: i64,
+    step: i64,
+}
+
+/// `None` when the query asks for a single instant rather than a series of them.
+fn grid(query: &Query) -> Result<Option<Grid>> {
+    let Some(step) = query.step else {
+        return Ok(None);
+    };
+
+    let (Some(start), Some(end)) = (query.start, query.end) else {
+        return Err(DataFusionError::Plan(
+            "a range query needs a start and an end to step between".to_string(),
+        ));
+    };
+    let (Some(start), Some(end)) = (start.timestamp_nanos_opt(), end.timestamp_nanos_opt()) else {
+        return Err(DataFusionError::Plan(
+            "the window is outside the range of nanosecond timestamps".to_string(),
+        ));
+    };
+
+    let step = i64::try_from(step.as_nanos())
+        .ok()
+        .filter(|step| *step > 0)
+        .ok_or_else(|| DataFusionError::Plan("the step must be a positive duration".to_string()))?;
+
+    let points = (end - start).max(0) / step + 1;
+    if points > MAX_POINTS {
+        return Err(DataFusionError::Plan(format!(
+            "this window and step would produce {points} points; the limit is {MAX_POINTS}"
+        )));
+    }
+
+    Ok(Some(Grid {
+        start,
+        last: start + (points - 1) * step,
+        step,
+    }))
+}
+
+/// The instants a row belongs to: every grid point `T` whose window
+/// `(T - range, T]` covers the row.
+///
+/// `T >= ts` and `T < ts + range`, rounded onto the grid and clamped to it. The
+/// clamping also covers the rounding: integer division truncates toward zero, so
+/// a row *before* `start` would round the wrong way without it.
+fn row_instants(grid: &Grid, range: i64) -> DfExpr {
+    let nanos = cast(col(TIMESTAMP), DataType::Int64);
+    let start = lit(grid.start);
+    let step = lit(grid.step);
+
+    let first = start.clone()
+        + ((nanos.clone() - start.clone() + step.clone() - lit(1_i64)) / step.clone())
+            * step.clone();
+    let last =
+        start.clone() + ((nanos + lit(range - 1) - start.clone()) / step.clone()) * step.clone();
+
+    gen_series(
+        greatest(vec![first, start]),
+        least(vec![last, lit(grid.last)]),
+        step,
+    )
+}
+
 /// A timestamp literal of the same type as the `timestamp` column.
 fn instant(nanos: i64) -> DfExpr {
     lit(ScalarValue::TimestampNanosecond(Some(nanos), None))
 }
 
-/// Plans an instant query: one sample per series over `(now - range, now]`.
+/// The window a range selector covers at `query`'s instant, as `(start, end]`.
 ///
-/// Half-open at the start, as Loki is — a line exactly `range` old belongs to the
+/// A range selector says how far back to look, so this needs only the instant to
+/// look back *from* — which is why Loki's instant query takes a `time` and no
+/// range of its own, and why `start` plays no part here.
+///
+/// Half-open at the start, as Loki is: a line exactly `range` old belongs to the
 /// previous window.
-///
-/// The series key is every label the catalog carries — `filename` for a text
-/// file, the mapped columns for a Parquet table — which is exactly Loki's series
-/// whenever the pipeline extracts no labels. The ones a parser stage extracts
-/// stay out of it until there is a canonical form to group them by. Once
-/// `sum by (…)` exists, its grouping replaces this.
-fn plan_range_aggregation(
-    catalog: &Catalog,
-    aggregation: &RangeAggregation,
-    query: &Query,
-) -> Result<LogicalPlan> {
-    // A range selector says how far back to look, so the window needs only the
-    // instant to look back *from* — which is why Loki's instant query takes a
-    // `time` and no range of its own, and why `start` plays no part here.
+fn range_window(aggregation: &RangeAggregation, query: &Query) -> Result<(i64, i64)> {
     let now = query.end.ok_or_else(|| {
         DataFusionError::Plan("a metric query needs an instant to evaluate at".to_string())
     })?;
@@ -247,25 +332,166 @@ fn plan_range_aggregation(
                 aggregation.range
             ))
         })?;
+    Ok((start, end))
+}
 
-    // `count(1)` counts lines; the byte variants measure log volume, so they sum
-    // the lines' own lengths.
-    let value = match aggregation.op {
+/// What a range aggregation counts: lines, or the bytes those lines hold.
+fn range_value(aggregation: &RangeAggregation) -> DfExpr {
+    match aggregation.op {
         RangeOp::CountOverTime | RangeOp::Rate => count(lit(1)),
         RangeOp::BytesOverTime | RangeOp::BytesRate => sum(octet_length(col(LINE))),
-    };
+    }
+}
 
-    // The rates are those same sums over the window, so they differ only here.
-    let sample = match aggregation.op {
-        RangeOp::CountOverTime | RangeOp::BytesOverTime => col(VALUE),
-        RangeOp::Rate | RangeOp::BytesRate => col(VALUE) / lit(aggregation.range.as_secs_f64()),
-    };
+/// The rates are the `_over_time` sums over the window, which is the only thing
+/// separating the two pairs — so this is applied to whatever the sum turned out
+/// to be, including an average of sums.
+fn range_sample(aggregation: &RangeAggregation, value: DfExpr) -> DfExpr {
+    match aggregation.op {
+        RangeOp::CountOverTime | RangeOp::BytesOverTime => value,
+        RangeOp::Rate | RangeOp::BytesRate => value / lit(aggregation.range.as_secs_f64()),
+    }
+}
+
+/// What a range aggregation's samples are keyed on.
+enum GroupBy<'a> {
+    /// Every label the catalog carries — a bare range aggregation's series. For
+    /// a catalog whose labels are columns that is exactly Loki's series, bar the
+    /// labels a parser stage extracted.
+    CatalogLabels,
+    /// What a vector operator groups by, folded into the aggregate.
+    Grouping(Option<&'a Grouping>),
+}
+
+/// The columns a grouping keys on, read off the pipeline.
+///
+/// `by (…)` names its labels, so each becomes a column of its own and the result
+/// reads like any other. `without (…)` cannot: which labels remain depends on
+/// the data, so the key is the label *set* with those names removed, and the
+/// output layer renders it from the `labels` column.
+fn grouping_keys(grouping: Option<&Grouping>, schema: &DFSchema) -> Vec<DfExpr> {
+    match grouping {
+        Some(Grouping::By(names)) => names
+            .iter()
+            .map(|name| label_expr(name, schema).alias(name))
+            .collect(),
+        Some(Grouping::Without(names)) => vec![without_labels(series_labels(schema), names)],
+        // No grouping collapses everything into one series.
+        None => Vec::new(),
+    }
+}
+
+/// The same, applied to a label set that an inner aggregate already built.
+fn regrouping_keys(grouping: Option<&Grouping>) -> Vec<DfExpr> {
+    match grouping {
+        Some(Grouping::By(names)) => names
+            .iter()
+            .map(|name| {
+                label_value()
+                    .call(vec![col(LABELS), lit(name.clone())])
+                    .alias(name)
+            })
+            .collect(),
+        Some(Grouping::Without(names)) => vec![without_labels(col(LABELS), names)],
+        None => Vec::new(),
+    }
+}
+
+fn without_labels(labels: DfExpr, names: &[String]) -> DfExpr {
+    labels_without()
+        .call(
+            [labels]
+                .into_iter()
+                .chain(names.iter().map(|name| lit(name.clone())))
+                .collect(),
+        )
+        .alias(LABELS)
+}
+
+/// One aggregate over the window, keyed as `group_by` says.
+fn plan_range_samples(
+    catalog: &Catalog,
+    aggregation: &RangeAggregation,
+    query: &Query,
+    group_by: GroupBy,
+) -> Result<LogicalPlan> {
+    let (start, end) = range_window(aggregation, query)?;
+    let value = range_value(aggregation);
+    let sample = range_sample(aggregation, col(VALUE));
 
     let builder = log_builder(catalog, &aggregation.query)?;
-    // One series per label set, which for a catalog whose labels are columns is
-    // exactly Loki's — bar the labels a parser stage extracted, which stay out of
-    // the key until there is a canonical form to group them by.
-    let series = label_columns(builder.schema());
+    let schema = Arc::new(builder.schema().as_ref().clone());
+    let series: Vec<DfExpr> = match group_by {
+        GroupBy::CatalogLabels => label_columns(&schema),
+        GroupBy::Grouping(grouping) => grouping_keys(grouping, &schema),
+    };
+
+    // A range query keys on the instant as well as the series, so the same
+    // aggregate answers both shapes — it just gains a column.
+    if let Some(grid) = grid(query)? {
+        let range = i64::try_from(aggregation.range.as_nanos()).map_err(|_| {
+            DataFusionError::Plan(format!("a range of {:?} is too long", aggregation.range))
+        })?;
+
+        // The series expressions are evaluated once here, because the aggregate
+        // below groups by the *unnested* rows and cannot see the pipeline's
+        // columns any more.
+        let named: Vec<DfExpr> = series
+            .iter()
+            .map(|label| label.clone().alias(label.schema_name().to_string()))
+            .collect();
+        let keys: Vec<DfExpr> = series
+            .iter()
+            .map(|label| col(label.schema_name().to_string()))
+            .collect();
+
+        return builder
+            // Anything too old to reach the first instant, or newer than the
+            // last, belongs to no window at all.
+            .filter(
+                col(TIMESTAMP)
+                    .gt(instant(grid.start - range))
+                    .and(col(TIMESTAMP).lt_eq(instant(grid.last))),
+            )?
+            .project(
+                named
+                    .into_iter()
+                    .chain([col(LINE), row_instants(&grid, range).alias(INSTANTS)])
+                    .collect::<Vec<_>>(),
+            )?
+            // One row per instant the line belongs to. A line that reaches none
+            // of them — a step wider than the range leaves gaps — yields an
+            // empty list, and dropping those is why nulls are not preserved.
+            .unnest_column_with_options(INSTANTS, UnnestOptions::new().with_preserve_nulls(false))?
+            .aggregate(
+                keys.iter()
+                    .cloned()
+                    .chain([col(INSTANTS)])
+                    .collect::<Vec<_>>(),
+                vec![value.alias(VALUE)],
+            )?
+            // Samples ascend in time within a series, which is part of the
+            // answer: a matrix whose points are shuffled is not a time series.
+            .sort(
+                keys.iter()
+                    .map(|label| label.clone().sort(true, false))
+                    .chain([col(INSTANTS).sort(true, false)])
+                    .collect::<Vec<_>>(),
+            )?
+            .project(
+                keys.into_iter()
+                    .chain([
+                        cast(
+                            col(INSTANTS),
+                            DataType::Timestamp(TimeUnit::Nanosecond, None),
+                        )
+                        .alias(TIMESTAMP),
+                        sample.alias(VALUE),
+                    ])
+                    .collect::<Vec<_>>(),
+            )?
+            .build();
+    }
 
     builder
         .filter(
@@ -276,11 +502,20 @@ fn plan_range_aggregation(
         .aggregate(series.clone(), vec![value.alias(VALUE)])?
         .project(
             series
-                .into_iter()
+                .iter()
+                .map(|label| col(label.schema_name().to_string()))
                 .chain([instant(end).alias(TIMESTAMP), sample.alias(VALUE)])
                 .collect::<Vec<_>>(),
         )?
         .build()
+}
+
+fn plan_range_aggregation(
+    catalog: &Catalog,
+    aggregation: &RangeAggregation,
+    query: &Query,
+) -> Result<LogicalPlan> {
+    plan_range_samples(catalog, aggregation, query, GroupBy::CatalogLabels)
 }
 
 /// The label columns of `schema`, in schema order.
@@ -326,6 +561,19 @@ fn label_expr(name: &str, schema: &DFSchema) -> DfExpr {
 ///   silently losing the line. We have no `__error__` label, so such a line is
 ///   kept unflagged: the rows match Loki, the explanation does not.
 fn label_predicate(filter: &LabelFilter, schema: &DFSchema) -> Result<DfExpr> {
+    // A typed comparison against a label that lives in the `labels` list goes
+    // through one UDF call rather than the three-branch `CASE` below. The
+    // optimizer rewrites that `CASE` into boolean logic and duplicates the value
+    // expression; once filter pushdown has inlined `logfmt_parse` into it, every
+    // line is parsed several times per batch.
+    //
+    // A label the catalog materialises as a column has no such problem —
+    // duplicating a column reference costs nothing — so it keeps the `CASE` and
+    // the vectorised kernels that go with it.
+    if !matches!(filter.value, LabelValue::String(_)) && !is_label_column(&filter.label, schema) {
+        return compare_label(filter);
+    }
+
     let value = label_expr(&filter.label, schema);
 
     match &filter.value {
@@ -349,6 +597,47 @@ fn label_predicate(filter: &LabelFilter, schema: &DFSchema) -> Result<DfExpr> {
             numeric_label_predicate(value, parsed, filter, lit(*bytes))
         }
     }
+}
+
+/// One call: the lookup, the parse and the comparison together.
+///
+/// Everything is compared as `f64` — seconds for a duration, bytes for a size —
+/// which is exact for any value a log line realistically carries, and loses
+/// precision only above 2^53 bytes.
+fn compare_label(filter: &LabelFilter) -> Result<DfExpr> {
+    let compare = match filter.op {
+        LabelFilterOp::Eq => Compare::Eq,
+        LabelFilterOp::Neq => Compare::Neq,
+        LabelFilterOp::Gt => Compare::Gt,
+        LabelFilterOp::Gte => Compare::Gte,
+        LabelFilterOp::Lt => Compare::Lt,
+        LabelFilterOp::Lte => Compare::Lte,
+        op => {
+            return Err(DataFusionError::Plan(format!(
+                "label filter on {:?}: {op:?} needs a string on the right",
+                filter.label
+            )));
+        }
+    };
+
+    let (kind, literal) = match &filter.value {
+        LabelValue::Number(number) => (Kind::Number, *number),
+        LabelValue::Duration(duration) => (Kind::Duration, duration.as_secs_f64()),
+        LabelValue::Bytes(bytes) => (Kind::Bytes, *bytes as f64),
+        LabelValue::String(_) => {
+            return Err(DataFusionError::Internal(
+                "a string label filter does not compare numerically".to_string(),
+            ));
+        }
+    };
+
+    // The kind and the comparison pick the function; only the label and the
+    // value are arguments.
+    Ok(label_compare(kind, compare).call(vec![
+        col(LABELS),
+        lit(filter.label.clone()),
+        lit(literal),
+    ]))
 }
 
 fn string_label_predicate(value: DfExpr, filter: &LabelFilter, text: &str) -> Result<DfExpr> {
@@ -399,6 +688,148 @@ fn numeric_label_predicate(
     when(value.is_null(), lit(false))
         .when(parsed.clone().is_null(), lit(true))
         .otherwise(binary_expr(parsed, op, literal))
+}
+
+/// Plans `sum by (level) (count_over_time(…[5m]))` and the other vector
+/// operators.
+///
+/// Two aggregates, because that is what the question is: the inner one gives a
+/// sample per *series*, the outer one combines those samples across series. Only
+/// `sum` would survive collapsing them into one — a sum of counts is a count of
+/// the union, but an average of counts is not.
+///
+/// The inner series key is the canonical label set, so labels a parser stage
+/// extracted are part of the series identity, as they are in Loki.
+fn plan_vector_aggregation(
+    catalog: &Catalog,
+    aggregation: &VectorAggregation,
+    query: &Query,
+) -> Result<LogicalPlan> {
+    // Three of the five need no per-series rows at all, so they group by the
+    // wanted labels directly rather than materialising a group per distinct
+    // label set — which, after `| logfmt`, is very nearly a group per line.
+    match aggregation.op {
+        // A sum of per-series counts is the count of their union, and the same
+        // holds for the byte sums and for both rates, which are those sums over
+        // a constant.
+        VectorOp::Sum => {
+            return plan_range_samples(
+                catalog,
+                &aggregation.inner,
+                query,
+                GroupBy::Grouping(aggregation.grouping.as_ref()),
+            );
+        }
+        // `avg` and `count` need to know *how many* series there are, which a
+        // distinct count of their fingerprints answers without keeping the sets.
+        VectorOp::Avg | VectorOp::Count => {
+            return plan_counted_series(catalog, aggregation, query);
+        }
+        // An extreme of per-series values cannot be derived from aggregates over
+        // lines, so those keep the two aggregates below.
+        VectorOp::Min | VectorOp::Max => {}
+    }
+
+    let (start, end) = range_window(&aggregation.inner, query)?;
+    let value = range_value(&aggregation.inner);
+    let sample = range_sample(&aggregation.inner, col(VALUE));
+
+    let builder = log_builder(catalog, &aggregation.inner.query)?;
+    let series = series_labels(builder.schema());
+
+    // Per series, inside the window.
+    let samples = builder
+        .filter(
+            col(TIMESTAMP)
+                .gt(instant(start))
+                .and(col(TIMESTAMP).lt_eq(instant(end))),
+        )?
+        .aggregate(vec![series.alias(LABELS)], vec![value.alias(VALUE)])?
+        .project(vec![col(LABELS), sample.alias(VALUE)])?;
+
+    // Then across them, keyed on what the grouping asks for — read off the label
+    // set the inner aggregate produced.
+    let group = regrouping_keys(aggregation.grouping.as_ref());
+
+    let combined = match aggregation.op {
+        VectorOp::Sum => sum(col(VALUE)),
+        VectorOp::Avg => avg(col(VALUE)),
+        VectorOp::Min => min(col(VALUE)),
+        VectorOp::Max => max(col(VALUE)),
+        // `count` counts series, not lines: the rows here are already one per
+        // series.
+        VectorOp::Count => count(lit(1)),
+    };
+
+    samples
+        .aggregate(group.clone(), vec![combined.alias(VALUE)])?
+        .project(
+            group
+                .iter()
+                .map(|key| col(key.schema_name().to_string()))
+                .chain([instant(end).alias(TIMESTAMP), col(VALUE)])
+                .collect::<Vec<_>>(),
+        )?
+        .build()
+}
+
+/// Plans `avg by (…)` and `count by (…)` as a single aggregate.
+///
+/// Both want the number of series in each group, which a distinct count of
+/// `labels_fingerprint` gives for the price of a `u64` per series rather than a
+/// group key per series:
+///
+/// - `count` *is* that number;
+/// - `avg` is the group's total over it, because the mean of the series' samples
+///   is their sum divided by how many there are.
+fn plan_counted_series(
+    catalog: &Catalog,
+    aggregation: &VectorAggregation,
+    query: &Query,
+) -> Result<LogicalPlan> {
+    let (start, end) = range_window(&aggregation.inner, query)?;
+
+    let builder = log_builder(catalog, &aggregation.inner.query)?;
+    let schema = Arc::new(builder.schema().as_ref().clone());
+
+    let group = grouping_keys(aggregation.grouping.as_ref(), &schema);
+    let series = count_distinct(labels_fingerprint().call(vec![series_labels(&schema)]));
+
+    let aggregates = match aggregation.op {
+        VectorOp::Count => vec![series.alias(VALUE)],
+        _ => vec![
+            range_value(&aggregation.inner).alias(VALUE),
+            series.alias(SERIES),
+        ],
+    };
+
+    // `count` answers in series, so it is not a rate even when the inner
+    // aggregation is one. An average of rates is still a rate.
+    let sample = match aggregation.op {
+        VectorOp::Count => col(VALUE),
+        // Cast first: both sides are integers, and integer division would make
+        // an average of 3 and 1 come out as 2.
+        _ => range_sample(
+            &aggregation.inner,
+            cast(col(VALUE), DataType::Float64) / cast(col(SERIES), DataType::Float64),
+        ),
+    };
+
+    builder
+        .filter(
+            col(TIMESTAMP)
+                .gt(instant(start))
+                .and(col(TIMESTAMP).lt_eq(instant(end))),
+        )?
+        .aggregate(group.clone(), aggregates)?
+        .project(
+            group
+                .iter()
+                .map(|label| col(label.schema_name().to_string()))
+                .chain([instant(end).alias(TIMESTAMP), sample.alias(VALUE)])
+                .collect::<Vec<_>>(),
+        )?
+        .build()
 }
 
 /// ANDs the matchers together, as Loki does. `None` for `{}`, which selects

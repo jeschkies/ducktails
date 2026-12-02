@@ -20,6 +20,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [dev-dependencies]
+dhat = "0.3.3"
 # Chosen over criterion for `AllocProfiler`: it reports allocation counts and
 # bytes next to the timings, which is half of what these benchmarks are for.
 divan = "0.1"
@@ -30,3 +31,13 @@ tower = { version = "0.5.3", features = ["util"] }
 [[bench]]
 name = "query"
 harness = false
+
+# Symbols, so a heap profile can name the allocation sites.
+#
+# A profile of its own rather than `release`, because the profile is part of
+# cargo's fingerprint: putting `debug` on `release` invalidates every cached
+# release artifact and makes each one slower to build and larger — including the
+# image, which CI builds on every run.
+[profile.profiling]
+inherits = "release"
+debug = 1

@@ -248,10 +248,12 @@ async fn the_pipeline_reads_the_line_view_without_casting_it() -> Result<()> {
     let (_dir, pattern) = logfmt_log_file();
 
     let ast = Parser::parse(r#"{} | logfmt |= "code=500""#).expect("test query must parse");
+    // `into_optimized_plan`, not `logical_plan`: the latter is the plan as built,
+    // and a coercion cast is inserted by the analyzer, which runs after it.
     let optimized = SessionContext::new()
         .execute_logical_plan(plan(&Catalog::files(&pattern), &Query::new(ast))?)
         .await?
-        .logical_plan()
+        .into_optimized_plan()?
         .display_indent()
         .to_string();
 
@@ -572,4 +574,242 @@ async fn a_metric_query_needs_an_instant() {
         plan(&Catalog::files(&pattern), &Query::new(ast)).expect_err("no instant to evaluate at");
 
     assert!(err.to_string().contains("instant"), "got {err}");
+}
+
+/// Runs a metric query at `NOW` and returns `(series label, value)` pairs, for
+/// the shape a vector aggregation produces: one label column, then the sample.
+async fn grouped_samples(pattern: &str, query: &str) -> Result<Vec<(String, String)>> {
+    let ast = Parser::parse(query).expect("test query must parse");
+    let now: DateTime<Utc> = NOW.parse().expect("instant must parse");
+    let query = Query::new(ast).with_end(Some(now));
+
+    let batches = SessionContext::new()
+        .execute_logical_plan(plan(&Catalog::files(pattern), &query)?)
+        .await?
+        .collect()
+        .await?;
+
+    let options = datafusion::arrow::util::display::FormatOptions::default();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let label = datafusion::arrow::util::display::ArrayFormatter::try_new(
+            batch.column(0).as_ref(),
+            &options,
+        )?;
+        let value = datafusion::arrow::util::display::ArrayFormatter::try_new(
+            batch.column(batch.num_columns() - 1).as_ref(),
+            &options,
+        )?;
+        for row in 0..batch.num_rows() {
+            rows.push((label.value(row).to_string(), value.value(row).to_string()));
+        }
+    }
+    rows.sort();
+    Ok(rows)
+}
+
+/// `sum by (level)` is the query Grafana panels are built from, and the one
+/// place a parser stage's labels have to be part of the series key.
+#[tokio::test]
+async fn sum_by_a_parsed_label() -> Result<()> {
+    let (_dir, pattern) = metric_log_files();
+
+    // In the window: three error lines (10:02, 10:03, 10:04) and one info (10:00).
+    let got = grouped_samples(
+        &pattern,
+        "sum by (level) (count_over_time({} | logfmt [5m]))",
+    )
+    .await?;
+
+    assert_eq!(
+        got,
+        vec![
+            ("error".to_string(), "3".to_string()),
+            ("info".to_string(), "1".to_string()),
+        ]
+    );
+    Ok(())
+}
+
+/// The operators differ in what they do *across* series, so they only agree
+/// when every series holds one line — which is why `count` and `avg` are
+/// checked against a label every line shares.
+#[tokio::test]
+async fn the_vector_operators_combine_series() -> Result<()> {
+    let (_dir, pattern) = metric_log_files();
+
+    // Ordered by series, so `a.log` and its three lines in the window come
+    // before `b.log` and its one. With no parser stage every line of a file is
+    // the same series, which is what separates the operators.
+    let cases = [
+        (
+            "sum by (filename) (count_over_time({}[5m]))",
+            vec!["3", "1"],
+        ),
+        // One series per file, so counting series gives one each.
+        (
+            "count by (filename) (count_over_time({}[5m]))",
+            vec!["1", "1"],
+        ),
+        // And the average of a lone series is that series' own value.
+        (
+            "avg by (filename) (count_over_time({}[5m]))",
+            vec!["3.0", "1.0"],
+        ),
+    ];
+
+    for (query, want) in cases {
+        let got: Vec<String> = grouped_samples(&pattern, query)
+            .await?
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(got, want, "query: {query}");
+    }
+    Ok(())
+}
+
+/// A range query is evaluated at every step, and each instant gets the window
+/// `(T - range, T]` — exactly, not rounded to a bucket.
+#[tokio::test]
+async fn a_range_query_samples_every_step() -> Result<()> {
+    let (_dir, pattern) = metric_log_files();
+    let at = |t: &str| Some(t.parse::<DateTime<Utc>>().expect("instant"));
+
+    let ast = Parser::parse("count_over_time({}[5m])").expect("test query must parse");
+    let query = Query::new(ast)
+        .with_start(at("2026-11-27T10:00:00Z"))
+        .with_end(at("2026-11-27T10:05:00Z"))
+        .with_step(Some(std::time::Duration::from_secs(60)));
+
+    let batches = SessionContext::new()
+        .execute_logical_plan(plan(&Catalog::files(&pattern), &query)?)
+        .await?
+        .sort_by(vec![col("filename"), col("timestamp")])?
+        .select_columns(&["value"])?
+        .collect()
+        .await?;
+
+    let got: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let column = b
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+            (0..b.num_rows())
+                .map(|i| column.value(i))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    // `a.log` has lines at 10:00, 10:02 and 10:04 within reach, so its six
+    // samples climb and then fall as the 10:00 line leaves the last window —
+    // `(10:00, 10:05]` excludes it, which is the half-open bound.
+    //
+    // `b.log` has one line, at 10:03, so only three instants see it and the
+    // three before them produce no sample at all.
+    assert_eq!(got, vec![1, 1, 2, 2, 3, 2, 1, 1, 1]);
+    Ok(())
+}
+
+/// A step that would ask for more points than Loki allows is refused, rather
+/// than building a plan with a literal per point.
+#[tokio::test]
+async fn too_many_points_is_refused() {
+    let (_dir, pattern) = metric_log_files();
+    let at = |t: &str| Some(t.parse::<DateTime<Utc>>().expect("instant"));
+
+    let ast = Parser::parse("count_over_time({}[5m])").expect("should parse");
+    let query = Query::new(ast)
+        .with_start(at("2026-11-27T00:00:00Z"))
+        .with_end(at("2026-11-28T00:00:00Z"))
+        .with_step(Some(std::time::Duration::from_secs(1)));
+
+    let err = plan(&Catalog::files(&pattern), &query).expect_err("86401 points is too many");
+
+    assert!(err.to_string().contains("11000"), "got {err}");
+}
+
+/// Runs a metric query at `NOW` and returns its rendered series: the metric
+/// labels as Loki would send them, with the sample.
+///
+/// Goes through `output`, because `without (…)` keys on a label *set* rather
+/// than on columns, and rendering that set is half of the feature.
+async fn rendered_series(pattern: &str, query: &str) -> Result<Vec<(String, String)>> {
+    let ast = Parser::parse(query).expect("test query must parse");
+    let now: DateTime<Utc> = NOW.parse().expect("instant must parse");
+    let query = Query::new(ast).with_end(Some(now));
+
+    let batches = SessionContext::new()
+        .execute_logical_plan(plan(&Catalog::files(pattern), &query)?)
+        .await?
+        .collect()
+        .await?;
+
+    let body = ducktails::output::json_result(ducktails::output::ResultKind::Samples, &batches)?;
+    let mut series: Vec<(String, String)> = body["data"]["result"]
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|sample| {
+            (
+                sample["metric"].to_string(),
+                sample["value"][1].as_str().expect("a string").to_string(),
+            )
+        })
+        .collect();
+    series.sort();
+    Ok(series)
+}
+
+/// `without (…)` groups by every label *except* those — so excluding everything
+/// else must agree with naming what is left.
+#[tokio::test]
+async fn without_agrees_with_by() -> Result<()> {
+    let (_dir, pattern) = metric_log_files();
+
+    let by = rendered_series(
+        &pattern,
+        r#"sum by (level) (count_over_time({} | logfmt [5m]))"#,
+    )
+    .await?;
+    let without = rendered_series(
+        &pattern,
+        r#"sum without (msg, filename) (count_over_time({} | logfmt [5m]))"#,
+    )
+    .await?;
+
+    assert_eq!(by, without);
+    // Three error lines and one info line are in the window.
+    assert_eq!(
+        by,
+        vec![
+            (r#"{"level":"error"}"#.to_string(), "3".to_string()),
+            (r#"{"level":"info"}"#.to_string(), "1".to_string()),
+        ]
+    );
+    Ok(())
+}
+
+/// The labels left over are rendered from the set, and the excluded ones are
+/// nowhere in it.
+#[tokio::test]
+async fn without_renders_the_remaining_labels() -> Result<()> {
+    let (_dir, pattern) = metric_log_files();
+
+    let series = rendered_series(
+        &pattern,
+        r#"max without (filename) (count_over_time({} | logfmt [5m]))"#,
+    )
+    .await?;
+
+    // Every line has its own `msg`, so each is its own series — with `filename`
+    // gone and `level` and `msg` kept.
+    assert_eq!(series.len(), 4, "got {series:?}");
+    for (metric, _) in &series {
+        assert!(metric.contains("level"), "got {metric}");
+        assert!(metric.contains("msg"), "got {metric}");
+        assert!(!metric.contains("filename"), "got {metric}");
+    }
+    Ok(())
 }

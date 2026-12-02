@@ -132,14 +132,63 @@ pub struct RangeAggregation {
     pub query: LogQuery,
 }
 
+/// A vector operator, which aggregates *across* series rather than over time.
+///
+/// `topk` and `bottomk` are missing: they need an ordering and a cut per
+/// instant, which is a different shape from these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorOp {
+    Sum,
+    Avg,
+    Min,
+    Max,
+    Count,
+}
+
+impl VectorOp {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "sum" => VectorOp::Sum,
+            "avg" => VectorOp::Avg,
+            "min" => VectorOp::Min,
+            "max" => VectorOp::Max,
+            "count" => VectorOp::Count,
+            _ => return None,
+        })
+    }
+}
+
+/// `by (level)` keeps those labels; `without (level)` keeps the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Grouping {
+    By(Vec<String>),
+    Without(Vec<String>),
+}
+
+/// `sum by (level) (count_over_time({app="x"}[5m]))`.
+///
+/// The grouping may be written before or after the parentheses, as Loki allows,
+/// but not in both places.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorAggregation {
+    pub op: VectorOp,
+    pub grouping: Option<Grouping>,
+    pub inner: RangeAggregation,
+}
+
+/// A metric query, which produces samples rather than lines.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MetricQuery {
+    Range(RangeAggregation),
+    Vector(VectorAggregation),
+}
+
 /// The root of a LogQL query.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// A log query: a selector plus a pipeline.
     Log(LogQuery),
-    /// A metric query. Only range aggregations so far; `sum`, `avg` and the
-    /// other vector operators wrap one of these.
-    Metric(RangeAggregation),
+    Metric(MetricQuery),
 }
 
 /// The `expected` side of a parse error names a *kind* of token, and `Duration`
@@ -168,9 +217,84 @@ impl<'a> Parser<'a> {
         match self.scanner.peek_token()? {
             Token::Identifier(name) => {
                 self.scanner.next_token()?; // the name is ours now
-                Ok(Expr::Metric(self.range_aggregation(name)?))
+                Ok(Expr::Metric(self.metric_query(name)?))
             }
             _ => Ok(Expr::Log(self.log_query()?)),
+        }
+    }
+
+    /// A range aggregation, or a vector operator wrapping one.
+    fn metric_query(&mut self, name: String) -> Result<MetricQuery, ParseError> {
+        match VectorOp::from_name(&name) {
+            Some(op) => Ok(MetricQuery::Vector(self.vector_aggregation(op)?)),
+            None => Ok(MetricQuery::Range(self.range_aggregation(name)?)),
+        }
+    }
+
+    /// Parse `sum by (level) (count_over_time(…[5m]))`, the operator already
+    /// read.
+    fn vector_aggregation(&mut self, op: VectorOp) -> Result<VectorAggregation, ParseError> {
+        let leading = self.grouping()?;
+
+        self.expect(Token::OpenParenthesis)?;
+        let inner = match self.scanner.next_token()? {
+            Token::Identifier(name) => self.range_aggregation(name)?,
+            other => {
+                return Err(ParseError::UnexpectedToken(
+                    other,
+                    Token::Identifier("count_over_time".into()),
+                ));
+            }
+        };
+        self.expect(Token::CloseParenthesis)?;
+
+        // Loki accepts the grouping on either side, so this reads the trailing
+        // form too — but writing both is a mistake worth naming.
+        let trailing = self.grouping()?;
+        let grouping = match (leading, trailing) {
+            (Some(_), Some(_)) => return Err(ParseError::GroupingTwice),
+            (grouping, None) | (None, grouping) => grouping,
+        };
+
+        Ok(VectorAggregation {
+            op,
+            grouping,
+            inner,
+        })
+    }
+
+    /// `by (a, b)` or `without (a, b)`, if one is there.
+    fn grouping(&mut self) -> Result<Option<Grouping>, ParseError> {
+        let by = match self.scanner.peek_token()? {
+            Token::Identifier(name) if name == "by" => true,
+            Token::Identifier(name) if name == "without" => false,
+            _ => return Ok(None),
+        };
+        self.scanner.next_token()?; // committed now
+
+        self.expect(Token::OpenParenthesis)?;
+        let mut labels = Vec::new();
+        if self.scanner.peek_token()? != Token::CloseParenthesis {
+            labels.push(self.label_name()?);
+            while self.eat(Token::Comma)? {
+                labels.push(self.label_name()?);
+            }
+        }
+        self.expect(Token::CloseParenthesis)?;
+
+        Ok(Some(match by {
+            true => Grouping::By(labels),
+            false => Grouping::Without(labels),
+        }))
+    }
+
+    fn label_name(&mut self) -> Result<String, ParseError> {
+        match self.scanner.next_token()? {
+            Token::Identifier(name) => Ok(name),
+            other => Err(ParseError::UnexpectedToken(
+                other,
+                Token::Identifier("label".into()),
+            )),
         }
     }
 
@@ -619,6 +743,49 @@ mod tests {
                     ],
                 }),
             ),
+            (
+                r#"sum by (level) (count_over_time({foo="bar"}[5m]))"#,
+                Expr::Metric(MetricQuery::Vector(VectorAggregation {
+                    op: VectorOp::Sum,
+                    grouping: Some(Grouping::By(vec!["level".into()])),
+                    inner: RangeAggregation {
+                        op: RangeOp::CountOverTime,
+                        range: Duration::from_secs(300),
+                        query: LogQuery {
+                            selector: Selector {
+                                matchers: vec![Matcher {
+                                    name: "foo".into(),
+                                    op: MatchOp::Eq,
+                                    value: "bar".into(),
+                                }],
+                            },
+                            pipeline: vec![],
+                        },
+                    },
+                })),
+            ),
+            (
+                // Loki takes the grouping on either side of the parentheses.
+                r#"avg(bytes_rate({foo="bar"}[1m])) without (filename, level)"#,
+                Expr::Metric(MetricQuery::Vector(VectorAggregation {
+                    op: VectorOp::Avg,
+                    grouping: Some(Grouping::Without(vec!["filename".into(), "level".into()])),
+                    inner: RangeAggregation {
+                        op: RangeOp::BytesRate,
+                        range: Duration::from_secs(60),
+                        query: LogQuery {
+                            selector: Selector {
+                                matchers: vec![Matcher {
+                                    name: "foo".into(),
+                                    op: MatchOp::Eq,
+                                    value: "bar".into(),
+                                }],
+                            },
+                            pipeline: vec![],
+                        },
+                    },
+                })),
+            ),
             /* |> !>
             (
                 r#"{foo="bar", bar!="baz"} |> "<_>" !> "<_> <_>""#,
@@ -667,7 +834,7 @@ mod tests {
         // anonymous type, so a table of closures would not typecheck as an array.
         type Check = fn(&ParseError) -> bool;
 
-        let cases: [(&str, Check, &str); 13] = [
+        let cases: [(&str, Check, &str); 15] = [
             (
                 r#"{foo="bar",}"#,
                 |e| matches!(e, ParseError::UnexpectedToken(Token::CloseBrace, _)),
@@ -734,6 +901,16 @@ mod tests {
                 r#"foo="bar""#,
                 |e| matches!(e, ParseError::UnknownFunction(n) if n == "foo"),
                 "a leading identifier can only be a function name",
+            ),
+            (
+                "sum by (level) (count_over_time({}[5m])) without (level)",
+                |e| matches!(e, ParseError::GroupingTwice),
+                "a grouping on both sides is a mistake, not a merge",
+            ),
+            (
+                "sum(5)",
+                |e| matches!(e, ParseError::UnexpectedToken(Token::Number(_), _)),
+                "a vector operator wraps a range aggregation, not a literal",
             ),
             (
                 // The bug this replaced: the pipe was consumed, the stage
