@@ -94,3 +94,62 @@ jobs:
       - name: logs
         if: always()
         run: docker logs ducktails || true
+
+      # The other half of the story: ducktails as Loki's querier. Grafana's API
+      # call goes to Loki's query-frontend, which queues it on the
+      # query-scheduler, which hands it to ducktails over gRPC; the answer goes
+      # back to the frontend. Nothing calls ducktails over HTTP here, which is
+      # what the `querier` target is for — so the only way to see it work is
+      # through the frontend.
+      #
+      # Grafana and promtail are left out: they pull hundreds of megabytes and
+      # nothing below asserts on them. `loki-write` is the same image as the
+      # rest, so it comes along for free.
+      - name: start Loki with ducktails as its querier
+        run: |
+          docker stop ducktails
+          docker tag ducktails:ci ducktails:local
+          docker compose -f compose.loki.yaml up -d --no-build \
+            loki-frontend loki-write ducktails
+
+      # Poll rather than sleep: until ducktails has registered with the
+      # scheduler a query *queues* instead of failing, and the generator needs a
+      # few seconds to write the first lines.
+      - name: query a log stream through the frontend
+        run: |
+          for _ in $(seq 1 90); do
+            body=$(curl -sG localhost:3100/loki/api/v1/query_range \
+              --data-urlencode 'query={filename="/logs/app.log"}' \
+              --data-urlencode "start=$(date -u -d '-5 minutes' +%Y-%m-%dT%H:%M:%SZ)" \
+              --data-urlencode "end=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --data-urlencode 'limit=5' || true)
+            if jq -e '[.data.result[].values[]] | length > 0' >/dev/null 2>&1 <<<"$body"; then
+              answered=yes
+              break
+            fi
+            sleep 2
+          done
+          [ -n "${answered:-}" ] || { echo "the frontend never answered"; exit 1; }
+          jq -e '.data.resultType == "streams"' <<<"$body" > /dev/null
+          jq '.data.result[0].values[0]' <<<"$body"
+
+      # And a metric query, which exercises rather more of the chain: the
+      # frontend splits it, asks `/index/stats` before planning, and sends
+      # `direction=BACKWARD` — each of which failed before it was tested here.
+      - name: query a metric through the frontend
+        run: |
+          curl -sfG localhost:3100/loki/api/v1/query_range \
+            --data-urlencode 'query=sum by (service) (count_over_time({filename="/logs/app.log"} | logfmt [1m]))' \
+            --data-urlencode "start=$(date -u -d '-3 minutes' +%Y-%m-%dT%H:%M:%SZ)" \
+            --data-urlencode "end=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --data-urlencode 'step=60' \
+          | tee /dev/stderr \
+          | jq -e '.data.resultType == "matrix" and (.data.result | length) > 0'
+
+      - name: compose logs
+        if: always()
+        run: docker compose -f compose.loki.yaml logs --tail 40 || true
+
+      - name: stop the stack
+        if: always()
+        run: docker compose -f compose.loki.yaml down -v || true

@@ -94,6 +94,9 @@ services:
   # starting before them is fine.
   ducktails:
     build: .
+    # Named, so CI can tag the image it already built and start the stack
+    # without building it a second time.
+    image: ducktails:local
     command:
       - querier
       - /logs/*.log
