@@ -26,26 +26,11 @@ use tower::ServiceExt as _;
 
 use crate::server::{Api, router};
 
-/// The generated clients, in one parent module: a cross-package reference in
-/// the protocol — `schedulerpb` carrying an `httpgrpc.HTTPRequest` — is
-/// generated as `super::httpgrpc`, so the three have to be siblings.
-mod proto {
-    pub mod httpgrpc {
-        tonic::include_proto!("httpgrpc");
-    }
-    pub mod schedulerpb {
-        tonic::include_proto!("schedulerpb");
-    }
-    pub mod frontendv2pb {
-        tonic::include_proto!("frontendv2pb");
-    }
-}
-
-use proto::frontendv2pb::QueryResultRequest;
-use proto::frontendv2pb::frontend_for_querier_client::FrontendForQuerierClient;
-use proto::httpgrpc::{Header, HttpRequest, HttpResponse};
-use proto::schedulerpb::scheduler_for_querier_client::SchedulerForQuerierClient;
-use proto::schedulerpb::{NotifyQuerierShutdownRequest, QuerierToScheduler};
+use crate::proto::frontendv2pb::QueryResultRequest;
+use crate::proto::frontendv2pb::frontend_for_querier_client::FrontendForQuerierClient;
+use crate::proto::httpgrpc::{Header, HttpRequest, HttpResponse};
+use crate::proto::schedulerpb::scheduler_for_querier_client::SchedulerForQuerierClient;
+use crate::proto::schedulerpb::{NotifyQuerierShutdownRequest, QuerierToScheduler};
 
 /// How long to wait before dialling the scheduler again, doubling to a ceiling.
 /// Loki's own worker backs off the same way, so a restarting scheduler does not

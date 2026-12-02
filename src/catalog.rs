@@ -24,6 +24,7 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionState;
 use datafusion::logical_expr::{Expr as DfExpr, LogicalPlanBuilder, cast, col, lit};
 
+use crate::index_gateway::{DEFAULT_TENANT, IndexGateway};
 use crate::table::{LABELS, LINE, LogTable, TIMESTAMP, is_label, labels_type};
 
 /// A resolved source: a name for `EXPLAIN` output and something to scan.
@@ -39,6 +40,12 @@ enum Kind {
     Files(Arc<LogTable>),
     /// A Parquet dataset that already has `timestamp` and `line` columns.
     Parquet(Arc<ListingTable>),
+    /// Loki's own storage, reached through its index gateway.
+    ///
+    /// The gateway answers which chunks a selector touches and what labels
+    /// exist; reading the chunks themselves is not implemented yet, so this
+    /// catalog answers the label endpoints and refuses to scan.
+    Loki(IndexGateway),
 }
 
 impl Catalog {
@@ -53,14 +60,62 @@ impl Catalog {
 
     /// Resolves `source` to a catalog.
     ///
-    /// A URI selects a Parquet dataset and its storage — `file://` locally,
-    /// `s3://` and friends once their object stores are registered. Anything
-    /// else is a path or glob of text logs, which keeps the bare-path case
-    /// working as it always has.
+    /// `loki://` is Loki's own storage, through the index gateway at that
+    /// address. Any other URI selects a Parquet dataset and its storage —
+    /// `file://` locally, `s3://` and friends once their object stores are
+    /// registered. Anything else is a path or glob of text logs, which keeps the
+    /// bare-path case working as it always has.
     pub async fn open(source: &str, state: &SessionState) -> Result<Self> {
         match source.split_once("://") {
+            Some(("loki", address)) => Self::loki(source, address),
             Some((scheme, _)) => Self::parquet(source, scheme, state).await,
             None => Ok(Self::files(source)),
+        }
+    }
+
+    /// `loki://<index gateway host:port>[?tenant=<id>]`.
+    ///
+    /// The tenant defaults to `fake`, which is what Loki uses when
+    /// `auth_enabled` is off and what its own components send.
+    fn loki(source: &str, address: &str) -> Result<Self> {
+        let (address, query) = match address.split_once('?') {
+            Some((address, query)) => (address, query),
+            None => (address, ""),
+        };
+
+        let mut tenant = DEFAULT_TENANT;
+        for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
+            match parameter.split_once('=') {
+                Some(("tenant", value)) => tenant = value,
+                _ => {
+                    return Err(DataFusionError::Plan(format!(
+                        "{source:?}: unknown parameter {parameter:?}, expected tenant"
+                    )));
+                }
+            }
+        }
+
+        if address.is_empty() {
+            return Err(DataFusionError::Plan(format!(
+                "{source:?}: expected loki://<index gateway host:port>"
+            )));
+        }
+
+        Ok(Self {
+            name: source.to_string(),
+            kind: Kind::Loki(IndexGateway::new(address, tenant)?),
+        })
+    }
+
+    /// The index service this catalog has, if it has one.
+    ///
+    /// A catalog whose labels are columns answers `/labels` from its schema; one
+    /// backed by Loki asks the gateway, because the labels are the data's, not
+    /// the table's.
+    pub fn index(&self) -> Option<&IndexGateway> {
+        match &self.kind {
+            Kind::Loki(gateway) => Some(gateway),
+            _ => None,
         }
     }
 
@@ -100,6 +155,12 @@ impl Catalog {
                 let source = provider_as_source(Arc::clone(table) as Arc<_>);
                 LogicalPlanBuilder::scan(reference, source, None)?.project(mapping)
             }
+            // The gateway says which chunks to read; reading them is the next
+            // step. Saying so beats answering a query with nothing, which is
+            // what an empty scan would do.
+            Kind::Loki(_) => Err(DataFusionError::NotImplemented(
+                "reading Loki's chunks: this catalog answers the label endpoints only".to_string(),
+            )),
         }
     }
 }
@@ -155,4 +216,55 @@ fn parquet_mapping(schema: &datafusion::arrow::datatypes::Schema) -> Result<Vec<
     );
 
     Ok(mapping)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `loki://` source resolves to the gateway at that address, without
+    /// dialling it: opening a catalog happens while planning, and a network
+    /// round trip there would be a surprise.
+    #[tokio::test]
+    async fn a_loki_url_opens_an_index_gateway() {
+        let ctx = datafusion::prelude::SessionContext::new();
+
+        for source in [
+            "loki://index-gateway:9008",
+            "loki://index-gateway:9008?tenant=acme",
+        ] {
+            let catalog = Catalog::open(source, &ctx.state())
+                .await
+                .unwrap_or_else(|e| panic!("{source}: {e}"));
+            assert!(catalog.index().is_some(), "{source} has an index");
+        }
+    }
+
+    /// Reading the chunks is the next milestone, and a query says so rather than
+    /// answering with nothing.
+    #[tokio::test]
+    async fn scanning_loki_is_not_implemented_yet() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let catalog = Catalog::open("loki://index-gateway:9008", &ctx.state())
+            .await
+            .expect("opens");
+
+        let error = match catalog.scan() {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("there is nothing to scan yet"),
+        };
+        assert!(error.contains("chunks"), "got {error}");
+    }
+
+    /// A mistyped parameter is a mistake worth reporting: silently ignoring it
+    /// would mean querying the wrong tenant.
+    #[tokio::test]
+    async fn an_unknown_loki_parameter_is_an_error() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        let error = match Catalog::open("loki://gateway:9008?tennant=acme", &ctx.state()).await {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("an unknown parameter should be reported"),
+        };
+        assert!(error.contains("tennant"), "got {error}");
+    }
 }

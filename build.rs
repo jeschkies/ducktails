@@ -8,10 +8,11 @@
 //! the container image, and no vendored binary in the dependency tree either.
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const PROTOS: [&str; 3] = [
+    const PROTOS: [&str; 4] = [
         "proto/scheduler.proto",
         "proto/frontend.proto",
         "proto/httpgrpc.proto",
+        "proto/indexgateway.proto",
     ];
 
     let descriptors = protox::compile(PROTOS, ["proto"])?;

@@ -156,12 +156,31 @@ struct LabelParams {
     end: Option<String>,
 }
 
-async fn labels(
-    State(api): State<Arc<Api>>,
-    UrlQuery(_params): UrlQuery<LabelParams>,
-) -> ApiResult {
-    let names = label_names(&api.catalog)?;
+async fn labels(State(api): State<Arc<Api>>, UrlQuery(params): UrlQuery<LabelParams>) -> ApiResult {
+    // A catalog with an index service knows its labels from the data; one whose
+    // labels are columns knows them from its schema.
+    let names = match api.catalog.index() {
+        Some(gateway) => {
+            let (from, through) = label_window(&params)?;
+            gateway.label_names(from, through).await?
+        }
+        None => label_names(&api.catalog)?,
+    };
+
     Ok(axum::Json(json!({ "status": "success", "data": names })))
+}
+
+/// The window a label query covers.
+///
+/// Loki defaults it to the last six hours, and so does this: a label endpoint
+/// with no window would otherwise ask the index about all of time.
+fn label_window(
+    params: &LabelParams,
+) -> std::result::Result<(DateTime<Utc>, DateTime<Utc>), ApiError> {
+    let through = optional_instant(params.end.as_deref())?.unwrap_or_else(Utc::now);
+    let from = optional_instant(params.start.as_deref())?
+        .unwrap_or_else(|| through - chrono::Duration::hours(6));
+    Ok((from, through))
 }
 
 async fn label_values(
@@ -169,6 +188,12 @@ async fn label_values(
     Path(name): Path<String>,
     UrlQuery(params): UrlQuery<LabelParams>,
 ) -> ApiResult {
+    if let Some(gateway) = api.catalog.index() {
+        let (from, through) = label_window(&params)?;
+        let values = gateway.label_values(&name, from, through).await?;
+        return Ok(axum::Json(json!({ "status": "success", "data": values })));
+    }
+
     let start = optional_instant(params.start.as_deref())?;
     let end = optional_instant(params.end.as_deref())?;
 
