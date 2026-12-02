@@ -125,9 +125,9 @@ Operators and literals:
 
 ### Server mode
 
-`ducktails serve` answers enough of Loki's HTTP API to browse logs in Grafana.
-Metric panels need the step grid below; after that, Loki's gRPC querier protocol
-would let it stand in for a querier.
+`ducktails serve` answers enough of Loki's HTTP API to browse logs in Grafana,
+and `ducktails querier` stands in for Loki's querier: it registers on Loki's
+query-scheduler and answers the queries a frontend queues there.
 
 - [x] `/ready`, `/status/buildinfo`, `/labels`, `/label/{name}/values`
 - [x] `/query` and `/query_range` for log queries — `streams`, which the output
@@ -135,9 +135,27 @@ would let it stand in for a querier.
 - [x] `/query_range` for metric queries: `matrix`, a sample per step
 - [x] A distroless image (`gcr.io/distroless/cc-debian12`) and a compose
       environment with Grafana, a log generator and the datasource provisioned
-- [ ] The gRPC querier protocol: `SchedulerForQuerier.QuerierLoop`, typed
-      `queryrange.QueryRequest` work, results returned to the frontend address
-      it hands over. A static scheduler address avoids needing dskit's ring.
+- [x] The gRPC querier protocol: `SchedulerForQuerier.QuerierLoop` to take work,
+      `FrontendForQuerier.QueryResult` to return it to the frontend address each
+      query names, and `NotifyQuerierShutdown` on the way out. A static scheduler
+      address avoids needing dskit's ring. What arrives is a serialised HTTP
+      request — `frontend.encoding` defaults to `json` — so the work runs through
+      the same router `serve` exposes, which needs no socket to be called.
+- [x] `/index/stats`, answering zero: the frontend's sharding middleware asks
+      before it plans, and a 404 there fails the whole query. Zero means one
+      shard, which is honest while `__shard__` selectors are unimplemented.
+- [x] `compose.loki.yaml`: Loki with no querier of its own — `write` ingesting,
+      `backend` running the scheduler, a query-frontend for Grafana to talk to,
+      and ducktails registered as the only querier.
+- [ ] `frontend.encoding=protobuf`: `queryrange.QueryRequest` and
+      `QueryResponse` instead of the HTTP envelope, which is the path Loki is
+      moving to. Answered 501 today, by name, rather than misread.
+- [ ] `stats.Stats` in the result, so the frontend's `summary` reflects what was
+      actually read rather than zeroes.
+- [ ] `/series`, `/index/volume`, `/index/volume_range` and the pattern
+      endpoints, which Grafana and the frontend ask for in richer setups. The
+      router names the path it does not serve, which is how the first two were
+      found.
 
 ### Instrumentation
 
@@ -168,6 +186,14 @@ stream label — so the planner resolves labels the same way whatever it is read
       shapes the engine works in, so a `Utf8` line and a millisecond timestamp
       read fine. Built on `ListingTable` with `ParquetFormat`, so listing,
       statistics pruning, projection and predicate pushdown come from DataFusion.
+- [ ] **Loki's own storage**, which is what makes `ducktails querier` answer
+      with Loki's data rather than whatever it was pointed at. Two halves: the
+      index gateway (`GetChunkRef`, `LabelNamesForMetricName`, `GetStats`) for
+      which chunks a selector and a window touch, and the chunk objects
+      themselves — Loki's block format, decoded into Arrow one chunk per
+      partition. A `loki://gateway:9008?chunks=<store>` URL, so `Catalog::open`
+      stays the only way in. Ingesters are deliberately out of scope, so data
+      not yet flushed is not visible.
 - [ ] **Parquet from object storage** — `s3://` and friends, once the object
       store is registered from catalog config.
 - [ ] Hive-partitioned layouts (`env=prod/service=api/…`) as label columns, which

@@ -15,9 +15,14 @@ clap = { version = "4.6.6", features = ["derive"] }
 datafusion = "55.0.0"
 datafusion-datasource = "55.0.0"
 glob = "0.3.4"
+prost = "0.14.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+tokio-stream = "0.1.19"
+tonic = "0.14.9"
+tonic-prost = "0.14.9"
+tower = { version = "0.5.3", features = ["util"] }
 
 [dev-dependencies]
 dhat = "0.3.3"
@@ -41,3 +46,7 @@ harness = false
 [profile.profiling]
 inherits = "release"
 debug = 1
+
+[build-dependencies]
+protox = "0.10.0"
+tonic-prost-build = "0.14.9"

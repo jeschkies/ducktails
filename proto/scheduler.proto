@@ -1,0 +1,44 @@
+// The querier's half of Loki's query-scheduler protocol.
+//
+// A querier dials the scheduler, registers on a long-running bidirectional
+// stream, and is handed one query at a time; an empty message back means "ready
+// for the next". The stream doubles as a liveness check, which is how the
+// scheduler keeps its list of queriers current.
+//
+// `SchedulerToQuerier.request` is a `oneof` in Loki, whose other arm carries a
+// protobuf `queryrange.QueryRequest`. Only the HTTP arm is declared here — it is
+// what `frontend.encoding=json`, the default, sends. A protobuf-encoded query
+// then arrives as an unknown field, leaving `httpRequest` unset, which the
+// worker answers with 501 rather than misreading.
+
+syntax = "proto3";
+
+package schedulerpb;
+
+import "httpgrpc.proto";
+
+service SchedulerForQuerier {
+  rpc QuerierLoop(stream QuerierToScheduler) returns (stream SchedulerToQuerier) {}
+  rpc NotifyQuerierShutdown(NotifyQuerierShutdownRequest) returns (NotifyQuerierShutdownResponse) {}
+}
+
+message QuerierToScheduler {
+  string querierID = 1;
+}
+
+message SchedulerToQuerier {
+  // The frontend's own ID for this query, which the result is returned under.
+  uint64 queryID = 1;
+  httpgrpc.HTTPRequest httpRequest = 2;
+  // Which frontend to send the result to — a querier answers the frontend
+  // directly, not the scheduler that handed out the work.
+  string frontendAddress = 3;
+  string userID = 4;
+  bool statsEnabled = 5;
+}
+
+message NotifyQuerierShutdownRequest {
+  string querierID = 1;
+}
+
+message NotifyQuerierShutdownResponse {}

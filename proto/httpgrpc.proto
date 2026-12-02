@@ -1,0 +1,30 @@
+// A subset of dskit's `httpgrpc`, which is how a query reaches a querier: the
+// frontend serialises an HTTP request, the scheduler hands it on, and the
+// querier answers with a serialised HTTP response.
+//
+// Hand-written rather than vendored, because Loki's own files import gogoproto
+// and most of `logproto.proto` to say the same thing. Field numbers match
+// <https://github.com/grafana/dskit/blob/main/httpgrpc/httpgrpc.proto>, which is
+// all the wire cares about.
+
+syntax = "proto3";
+
+package httpgrpc;
+
+message HTTPRequest {
+  string method = 1;
+  string url = 2;
+  repeated Header headers = 3;
+  bytes body = 4;
+}
+
+message HTTPResponse {
+  int32 Code = 1;
+  repeated Header headers = 2;
+  bytes body = 3;
+}
+
+message Header {
+  string key = 1;
+  repeated string values = 2;
+}

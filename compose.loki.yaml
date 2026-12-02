@@ -1,0 +1,123 @@
+# ducktails as Loki's querier.
+#
+#   docker compose -f compose.loki.yaml up --build
+#   open http://localhost:3000/explore
+#
+# Loki runs without a querier of its own. Grafana asks the query-frontend, the
+# frontend queues the query on the scheduler, and ducktails — registered there
+# as a worker — picks it up, answers it, and hands the result to the frontend
+# over gRPC. No HTTP request ever reaches ducktails, which is why it binds no
+# port here.
+#
+# WHERE THE ANSWERS COME FROM: ducktails reads `/logs/app.log` directly, the same
+# file promtail is pushing into Loki. It does not yet read Loki's chunks — that
+# is the next milestone, an index-gateway catalog — so this environment proves
+# the protocol, not the storage. Expect the two sides to agree on content and to
+# disagree about labels: Loki's stream labels come from promtail, ducktails' from
+# the file name and `| logfmt`.
+name: ducktails-loki
+
+services:
+  # The same generator as `compose.yaml`: a line a second, with values that vary
+  # so grouping has something to group by.
+  loggen:
+    image: busybox:1.37
+    volumes:
+      - logs:/logs
+    command:
+      - sh
+      - -c
+      - |
+        i=0
+        while :; do
+          i=$$((i + 1))
+
+          case $$((i % 3)) in
+            0) service=api ;;
+            1) service=worker ;;
+            2) service=web ;;
+          esac
+
+          case $$((i % 10)) in
+            0) level=error; status=500 ;;
+            3) level=warn;  status=404 ;;
+            7) level=info;  status=301 ;;
+            *) level=info;  status=200 ;;
+          esac
+
+          printf '%s level=%s service=%s status=%s duration=%sms msg="request completed"\n' \
+            "$$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$level" "$$service" "$$status" \
+            "$$((i % 47 + 3))" >> /logs/app.log
+          sleep 1
+        done
+
+  # Distributor and ingester.
+  loki-write:
+    image: &loki grafana/loki:3.5.8
+    command: ["-config.file=/etc/loki/loki.yaml", "-target=write"]
+    volumes:
+      - ./compose/loki/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki:/loki
+
+  # Query-scheduler, index-gateway and compactor. This is the service ducktails
+  # registers with.
+  loki-backend:
+    image: *loki
+    command: ["-config.file=/etc/loki/loki.yaml", "-target=backend"]
+    volumes:
+      - ./compose/loki/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki:/loki
+
+  # What Grafana talks to. Splits and caches queries, then queues them on the
+  # scheduler for whichever querier is free — here, only ducktails.
+  loki-frontend:
+    image: *loki
+    command: ["-config.file=/etc/loki/loki.yaml", "-target=query-frontend"]
+    volumes:
+      - ./compose/loki/loki.yaml:/etc/loki/loki.yaml:ro
+    ports:
+      - "3100:3100"
+    depends_on:
+      - loki-backend
+
+  promtail:
+    image: grafana/promtail:3.5.8
+    command: ["-config.file=/etc/promtail/promtail.yaml"]
+    volumes:
+      - ./compose/loki/promtail.yaml:/etc/promtail/promtail.yaml:ro
+      - logs:/logs:ro
+    depends_on:
+      - loki-write
+
+  # No `ports`: a querier in this topology serves nothing. It dials the
+  # scheduler and the frontends, and the connection retries with backoff, so
+  # starting before them is fine.
+  ducktails:
+    build: .
+    command:
+      - querier
+      - /logs/*.log
+      - --scheduler-address
+      - loki-backend:9095
+    volumes:
+      - logs:/logs:ro
+    depends_on:
+      - loki-backend
+      - loggen
+
+  grafana:
+    image: grafana/grafana:13.0.14
+    ports:
+      - "3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    volumes:
+      - ./compose/loki/grafana:/etc/grafana/provisioning:ro
+    depends_on:
+      - loki-frontend
+
+volumes:
+  logs:
+  loki:

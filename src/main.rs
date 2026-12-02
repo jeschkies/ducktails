@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -12,6 +13,7 @@ use ducktails::catalog::Catalog;
 use ducktails::output::{Format, ResultKind, write_result};
 use ducktails::parser::{Expr, Parser};
 use ducktails::plan::{plan, plan_newest};
+use ducktails::querier;
 use ducktails::query::{Direction, Query};
 use ducktails::server;
 use ducktails::table::{LINE, TIMESTAMP, is_label};
@@ -35,6 +37,8 @@ enum Command {
     Query(QueryArgs),
     /// Serve a subset of Loki's HTTP API
     Serve(ServeArgs),
+    /// Answer queries as a worker on Loki's query-scheduler
+    Querier(QuerierArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -93,6 +97,35 @@ struct ServeArgs {
     /// special casing
     #[arg(long, default_value = "0.0.0.0:3100")]
     listen: String,
+}
+
+/// A querier serves nothing: the scheduler hands it work over gRPC and the
+/// answer goes to the frontend that asked. `--listen` is there for a readiness
+/// probe and for poking at it by hand, which is the only HTTP traffic a querier
+/// in this topology ever sees.
+#[derive(clap::Args, Debug)]
+struct QuerierArgs {
+    /// Log file or glob, Parquet URL, or anything else `Catalog` can open
+    #[arg(value_name = "SOURCE", value_parser = parse_source)]
+    source: String,
+
+    /// `host:port` of Loki's query-scheduler
+    #[arg(long, value_name = "HOST:PORT")]
+    scheduler_address: String,
+
+    /// How many queries to run at once; the scheduler gives each connection one
+    /// query at a time, so this is how many connections to open
+    #[arg(long, default_value_t = 4)]
+    max_concurrent: usize,
+
+    /// How the scheduler names this querier; defaults to the hostname, as
+    /// Loki's own querier does
+    #[arg(long, value_name = "ID")]
+    querier_id: Option<String>,
+
+    /// Also serve the HTTP API, for a readiness probe or a direct query
+    #[arg(long, value_name = "ADDR")]
+    listen: Option<String>,
 }
 
 /// The formats `--output` accepts. A separate enum from `output::Format` so the
@@ -223,6 +256,7 @@ async fn main() {
     let result = match &cli.command {
         Command::Query(args) => run_query(args).await,
         Command::Serve(args) => serve(args).await,
+        Command::Querier(args) => querier(args).await,
     };
 
     if let Err(e) = result {
@@ -276,9 +310,42 @@ async fn run_query(args: &QueryArgs) -> Result<()> {
     run(&ctx, logical_plan, args, kind).await
 }
 
+/// Loki names a querier after its host, and so does this: the scheduler logs it
+/// and queues against it, so it wants to be stable and recognisable.
+fn querier_id(args: &QuerierArgs) -> String {
+    args.querier_id
+        .clone()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| "ducktails".to_string())
+}
+
+async fn querier(args: &QuerierArgs) -> Result<()> {
+    let ctx = SessionContext::new();
+    let catalog = Catalog::open(&args.source, &ctx.state()).await?;
+    let api = std::sync::Arc::new(server::Api::new(ctx, catalog));
+
+    let worker = querier::Worker {
+        scheduler: args.scheduler_address.clone(),
+        concurrency: args.max_concurrent,
+        querier_id: querier_id(args),
+    };
+
+    // The HTTP API is off unless asked for: nothing in a scheduler topology
+    // calls it, and a port nobody calls is a port to explain.
+    match &args.listen {
+        None => querier::run(worker, api).await,
+        Some(listen) => {
+            let serving = server::serve(listen, Arc::clone(&api));
+            let querying = querier::run(worker, api);
+            tokio::try_join!(serving, querying).map(|_| ())
+        }
+    }
+}
+
 async fn serve(args: &ServeArgs) -> Result<()> {
     let ctx = SessionContext::new();
     let catalog = Catalog::open(&args.source, &ctx.state()).await?;
 
-    server::serve(&args.listen, server::Api::new(ctx, catalog)).await
+    server::serve(&args.listen, Arc::new(server::Api::new(ctx, catalog))).await
 }
