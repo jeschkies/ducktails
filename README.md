@@ -186,14 +186,23 @@ stream label — so the planner resolves labels the same way whatever it is read
       shapes the engine works in, so a `Utf8` line and a millisecond timestamp
       read fine. Built on `ListingTable` with `ParquetFormat`, so listing,
       statistics pruning, projection and predicate pushdown come from DataFusion.
-- [ ] **Loki's own storage**, which is what makes `ducktails querier` answer
-      with Loki's data rather than whatever it was pointed at. Two halves: the
-      index gateway (`GetChunkRef`, `LabelNamesForMetricName`, `GetStats`) for
-      which chunks a selector and a window touch, and the chunk objects
-      themselves — Loki's block format, decoded into Arrow one chunk per
-      partition. A `loki://gateway:9008?chunks=<store>` URL, so `Catalog::open`
-      stays the only way in. Ingesters are deliberately out of scope, so data
-      not yet flushed is not visible.
+- [x] **Loki's index**, through its index gateway: `loki://gateway:9095` asks
+      `LabelNamesForMetricName` and `LabelValuesForMetricName` what labels exist,
+      so `/labels` reports Loki's own rather than a file name. `GetChunkRef` and
+      `GetStats` are there for the read path below. The gateway only sees
+      *uploaded* index files and `head_manager.go` hardcodes a 15 minute
+      rotation, so freshly written streams take that long to appear — a querier
+      normally covers the gap by asking the ingesters, which is out of scope.
+- [ ] **Loki's chunks**: the objects those refs point at, decoded into Arrow one
+      chunk per partition, which is what makes `ducktails querier` answer with
+      Loki's data rather than whatever it was pointed at. A `?chunks=<store>`
+      parameter says where they live. Until then a `loki://` catalog answers the
+      label endpoints and refuses to scan, rather than answering a query with
+      nothing.
+- [ ] **Vortex** (`spikes/vortex`), measured before being believed: on 200k log
+      rows it beats *uncompressed* Parquet 5.9x on a line filter and 1.65x on a
+      full scan of the line, ties on a group-by, and writes a file 2.3x the size
+      of a zstd Parquet one. It needs DataFusion 56, where this is on 55.
 - [ ] **Parquet from object storage** — `s3://` and friends, once the object
       store is registered from catalog config.
 - [ ] Hive-partitioned layouts (`env=prod/service=api/…`) as label columns, which

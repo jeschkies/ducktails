@@ -1,0 +1,20 @@
+# A spike, not a dependency: Vortex is built on DataFusion 56 and Arrow 60,
+# where ducktails is on 55 and 59, so its `TableProvider` cannot be registered in
+# ducktails' own `SessionContext`. Its own crate, with its own `[workspace]`, so
+# the root build never sees it.
+[package]
+name = "vortex-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+arrow = "60"
+datafusion = "56"
+futures = "0.3.34"
+parquet = "60"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
+vortex = "0.96"
+vortex-datafusion = "0.96"
