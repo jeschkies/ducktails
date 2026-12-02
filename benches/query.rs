@@ -150,6 +150,9 @@ fn range_query(bencher: divan::Bencher, query: &str) {
     // distinct label set, then combined by one label.
     "sum by (level) (count_over_time({} | logfmt [6h]))",
     "avg by (level) (count_over_time({} | logfmt [6h]))",
+    // Two labels, in the two places a label can be wanted: one grouped on, one
+    // filtered. Each costs its own pass over the line.
+    "sum by (status) (count_over_time({} | logfmt | duration>10ms [6h]))",
 ])]
 fn query(bencher: divan::Bencher, query: &str) {
     let (_dir, pattern) = logfmt_file();

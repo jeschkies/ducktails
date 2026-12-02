@@ -10,7 +10,7 @@ mod common;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use datafusion::arrow::array::{RecordBatch, StringArray, TimestampMillisecondArray};
+use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::error::Result;
 use datafusion::parquet::arrow::ArrowWriter;
@@ -27,7 +27,8 @@ const T: i64 = 1_795_773_600_000;
 /// A Parquet file of log rows, and a `file://` URL for the directory.
 ///
 /// `service` is neither `timestamp` nor `line`, so the catalog exposes it as a
-/// stream label without being told to.
+/// stream label without being told to — and `status` the same, as a *number*,
+/// which is the one label a typed filter can compare without parsing anything.
 fn parquet_logs() -> (TempDir, String) {
     let dir = tempdir().expect("tempdir");
     let path = dir.path().join("logs.parquet");
@@ -40,6 +41,7 @@ fn parquet_logs() -> (TempDir, String) {
         ),
         Field::new("line", DataType::Utf8, false),
         Field::new("service", DataType::Utf8, false),
+        Field::new("status", DataType::Int64, false),
     ]));
 
     let batch = RecordBatch::try_new(
@@ -56,6 +58,7 @@ fn parquet_logs() -> (TempDir, String) {
                 "level=info msg=done",
             ])),
             Arc::new(StringArray::from(vec!["api", "api", "worker"])),
+            Arc::new(Int64Array::from(vec![200, 500, 404])),
         ],
     )
     .expect("batch");
@@ -139,6 +142,57 @@ async fn logfmt_and_a_label_filter_over_parquet() -> Result<()> {
         ],
         &run(&url, r#"{} | logfmt | level="error""#, &["line"]).await?
     );
+    Ok(())
+}
+
+/// A label the catalog materialises as a number is compared with the engine's
+/// own kernels — no UDF, so a source could push the comparison down.
+///
+/// This is the one typed filter that needs no parsing, and the only remaining
+/// caller of the three-branch `CASE`: `value` tells absent from present, the
+/// cast tells a number from something that is not one.
+#[tokio::test]
+async fn a_numeric_parquet_column_compares_without_parsing() -> Result<()> {
+    let (_dir, url) = parquet_logs();
+
+    datafusion::assert_batches_eq!(
+        &[
+            "+---------------------------------------+",
+            "| line                                  |",
+            "+---------------------------------------+",
+            "| level=error msg=\"went wrong\" code=500 |",
+            "+---------------------------------------+",
+        ],
+        &run(&url, r#"{} | status>=500"#, &["line"]).await?
+    );
+
+    let ctx = SessionContext::new();
+    let catalog = Catalog::open(&url, &ctx.state()).await?;
+    let ast = Parser::parse(r#"{} | status>=500"#).expect("test query must parse");
+    let optimized = ctx
+        .execute_logical_plan(plan(&catalog, &Query::new(ast))?)
+        .await?
+        .into_optimized_plan()?
+        .display_indent()
+        .to_string();
+
+    assert!(
+        !optimized.contains("label_"),
+        "a number against a number needs no UDF:\n{optimized}"
+    );
+    Ok(())
+}
+
+/// Reading that same column as a duration is a parse, so it goes through the
+/// comparison UDF — and `500` is not a duration, which Loki answers by keeping
+/// the line and flagging it rather than dropping it.
+#[tokio::test]
+async fn a_duration_filter_on_a_number_keeps_the_line() -> Result<()> {
+    let (_dir, url) = parquet_logs();
+
+    let lines = run(&url, r#"{} | status>10ms"#, &["line"]).await?;
+    let rows: usize = lines.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(rows, 3, "an unparseable label keeps its line");
     Ok(())
 }
 
