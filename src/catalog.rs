@@ -138,6 +138,16 @@ impl Catalog {
         })
     }
 
+    /// Whether this catalog puts labels in the `labels` column itself.
+    ///
+    /// Loki does: structured metadata is attached to an *entry*, so it arrives
+    /// with the rows rather than being parsed out of a line or named by the
+    /// schema. Anything that reads a label has to look there as well as in the
+    /// line, and a series' identity has to include it.
+    pub fn provides_labels(&self) -> bool {
+        matches!(self.kind, Kind::Loki { .. })
+    }
+
     /// The index service this catalog has, if it has one.
     ///
     /// A catalog whose labels are columns answers `/labels` from its schema; one

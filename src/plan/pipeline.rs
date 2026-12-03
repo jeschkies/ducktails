@@ -72,7 +72,9 @@ pub(super) fn log_builder(
             // undefined. `labels` accumulates rather than being replaced, so
             // chained parser stages each see the previous stage's output.
             Stage::Logfmt => {
-                labels = Labels::Line;
+                if !catalog.provides_labels() {
+                    labels = Labels::Line;
+                }
                 match shred {
                     None => builder.project(
                         vec![

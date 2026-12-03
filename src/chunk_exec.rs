@@ -10,7 +10,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch, StringViewBuilder, new_null_array};
+use datafusion::arrow::array::{ArrayRef, RecordBatch, StringViewBuilder};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -23,7 +23,6 @@ use futures::StreamExt as _;
 use crate::chunk::{Chunk, decode};
 use crate::chunk_store::ChunkStore;
 use crate::proto::indexgatewaypb::ChunkRef;
-use crate::table::labels_type;
 
 /// One partition's worth of chunks.
 type Partition = Vec<ChunkRef>;
@@ -99,9 +98,10 @@ impl ChunkScan {
         let mut columns: Vec<ArrayRef> = vec![
             Arc::clone(chunk.entries.column(0)),
             Arc::clone(chunk.entries.column(1)),
-            // Nothing has extracted labels yet, as for a text file before a
-            // parser stage.
-            new_null_array(&labels_type(), rows),
+            // The structured metadata the chunk carried, which is where a label
+            // filter and a grouping key find it — and which a parser stage
+            // appends to rather than replaces.
+            Arc::clone(chunk.entries.column(2)),
         ];
 
         for label in labels {

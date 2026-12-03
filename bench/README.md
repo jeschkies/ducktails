@@ -128,34 +128,19 @@ shape            engine         req/s     Mlines/s     p95 ms      cpu s  cpu s/
   both sides rather than on.
 - Only `/loki/api/v1/query_range` is compared: it is the route both paths
   implement and the one querytee knows how to diff.
-- **Structured metadata is the whole of the difference**, and `run.sh diff`
-  measures it. Over a ten minute window the two paths return:
+- **All five shapes agree**, series, entries and values, which `run.sh diff`
+  checks. Getting there took reading structured metadata — the labels Loki
+  attaches to an entry — and it was worth the trouble: before, the same 2817
+  lines arrived in 94 streams here against Loki's 2059, and
+  `| logfmt | level="error"` returned 204 lines against 710, because `level` is
+  metadata on entries whose lines are not logfmt at all.
 
-  | shape | lines | grouping |
-  |---|---|---|
-  | `{env="prod"}` | identical, 2817 | 2059 streams vs 94 |
-  | `{env="prod"} \|= "error"` | identical, 689 | 491 vs 79 |
-  | `{env="prod"} \| logfmt \| level="error"` | **differ: 710 vs 204** | 539 vs 204 |
-  | `sum by (env) (count_over_time(…[5m]))` | identical | identical |
-  | `sum by (env) (count_over_time(… \| logfmt [5m]))` | identical | identical |
+  It is not free. Building a label list per entry cost `line_filter` about 45%
+  more CPU and doubled its memory, and on `logfmt_filter` ducktails is now a
+  fifth *slower* per line than Loki, because a filter after a parser stage reads
+  the list rather than the line. Reading the line first and the list only on a
+  miss is the obvious next move.
 
-  The generator attaches `level`, `detected_level`, `trace_id`, `span_id` and
-  `resource_*` to every entry as structured metadata, and in Loki those are part
-  of a stream's labels. So Loki splits the same lines across many more streams,
-  and — the one that costs results — a label filter can match them: Loki returns
-  506 lines we do not, including syslog lines like `<14>host-70 systemd[9652]:
-  Starting service...` where `| logfmt | level="error"` matches metadata rather
-  than anything in the line. ducktails skips those symbols by their length while
-  decoding, so it parses no `level` and drops the entry.
-
-  On raw data — selectors, line filters, and any aggregate with an explicit
-  `by (…)` — the two agree exactly, values included.
-
-  The grouping on the `| logfmt` row was once 28 streams against Loki's 539,
-  which looked like more structured metadata and was not: we were extracting the
-  parsed labels and then not rendering them, so every line landed in its
-  catalog-labelled stream. One line per stream is what Loki does with per-line
-  fields like `msg` and `caller`, and it is what `streams_result` reports now.
 - `run.sh calibrate` reports **zero lines for `count_over_time`**, because Loki's
   `totalLinesProcessed` is not populated the same way for metric queries. Until
   that is sorted, the per-line figures for metric shapes are not meaningful —
