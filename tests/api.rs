@@ -171,3 +171,54 @@ async fn a_bad_query_is_a_bad_request() {
         "should quote the parser"
     );
 }
+
+/// Loki's query-frontend re-encodes a query before handing it to a querier, and
+/// `direction` comes back as the protobuf enum's name — `BACKWARD`, not
+/// `backward`. A querier that only takes the lowercase spelling answers 400 to
+/// every query the frontend sends, which is exactly what it did.
+#[tokio::test]
+async fn direction_is_case_insensitive() {
+    for spelling in ["BACKWARD", "backward", "Forward", "FORWARD"] {
+        let (status, body) = request(&format!(
+            "/loki/api/v1/query_range?query=%7B%7D&start=2026-11-27T09:00:00Z\
+             &end=2026-11-27T11:00:00Z&direction={spelling}"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "direction={spelling}: {body:?}");
+    }
+
+    let (status, _) = request(
+        "/loki/api/v1/query_range?query=%7B%7D&start=2026-11-27T09:00:00Z\
+         &end=2026-11-27T11:00:00Z&direction=sideways",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a direction that is neither"
+    );
+}
+
+/// The frontend's sharding middleware asks what a query would read *before* it
+/// plans one, and a 404 there fails the whole query. Zero means one shard.
+#[tokio::test]
+async fn index_stats_answers_zero() {
+    let (status, body) = request("/loki/api/v1/index/stats?query=%7B%7D").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body.expect("json"),
+        serde_json::json!({ "streams": 0, "chunks": 0, "bytes": 0, "entries": 0 })
+    );
+}
+
+/// A path we do not serve says so, rather than answering a 404 with no body: a
+/// frontend degrading quietly is harder to explain than one that tells you.
+#[tokio::test]
+async fn an_unknown_path_names_itself() {
+    let (status, body) = request("/loki/api/v1/index/volume?query=%7B%7D").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(
+        format!("{body:?}").contains("/loki/api/v1/index/volume"),
+        "got {body:?}"
+    );
+}

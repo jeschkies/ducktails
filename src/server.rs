@@ -46,14 +46,14 @@ impl Api {
 }
 
 /// Serves until the process ends.
-pub async fn serve(listen: &str, api: Api) -> Result<()> {
+pub async fn serve(listen: &str, api: Arc<Api>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| DataFusionError::IoError(e).context(format!("listening on {listen}")))?;
 
     eprintln!("ducktails: listening on {listen}");
 
-    axum::serve(listener, router(Arc::new(api)))
+    axum::serve(listener, router(api))
         .await
         .map_err(|e| DataFusionError::IoError(e).context("serving"))
 }
@@ -65,13 +65,31 @@ pub fn router(api: Arc<Api>) -> Router {
         .route("/loki/api/v1/status/buildinfo", get(buildinfo))
         .route("/loki/api/v1/labels", get(labels))
         .route("/loki/api/v1/label/{name}/values", get(label_values))
+        // A frontend asks for these before it asks for the query itself.
+        .route(
+            "/loki/api/v1/index/stats",
+            get(index_stats).post(index_stats),
+        )
         // Grafana sends queries as GET or, when they are long, as a form POST.
         .route("/loki/api/v1/query", get(query_get).post(query_post))
         .route(
             "/loki/api/v1/query_range",
             get(query_range_get).post(query_range_post),
         )
+        // A frontend asks a querier for more than queries — index statistics,
+        // shard boundaries, detected fields. Saying which path was missed beats
+        // a bare 404 when something upstream quietly degrades.
+        .fallback(unknown)
         .with_state(api)
+}
+
+async fn unknown(request: axum::extract::Request) -> ApiError {
+    let path = request.uri().path().to_string();
+    eprintln!("ducktails: no route for {} {path}", request.method());
+    ApiError(
+        StatusCode::NOT_FOUND,
+        format!("ducktails does not implement {path}\n"),
+    )
 }
 
 /// A failed request, rendered as Loki renders one: a status and a plain-text
@@ -138,12 +156,31 @@ struct LabelParams {
     end: Option<String>,
 }
 
-async fn labels(
-    State(api): State<Arc<Api>>,
-    UrlQuery(_params): UrlQuery<LabelParams>,
-) -> ApiResult {
-    let names = label_names(&api.catalog)?;
+async fn labels(State(api): State<Arc<Api>>, UrlQuery(params): UrlQuery<LabelParams>) -> ApiResult {
+    // A catalog with an index service knows its labels from the data; one whose
+    // labels are columns knows them from its schema.
+    let names = match api.catalog.index() {
+        Some(gateway) => {
+            let (from, through) = label_window(&params)?;
+            gateway.label_names(from, through).await?
+        }
+        None => label_names(&api.catalog)?,
+    };
+
     Ok(axum::Json(json!({ "status": "success", "data": names })))
+}
+
+/// The window a label query covers.
+///
+/// Loki defaults it to the last six hours, and so does this: a label endpoint
+/// with no window would otherwise ask the index about all of time.
+fn label_window(
+    params: &LabelParams,
+) -> std::result::Result<(DateTime<Utc>, DateTime<Utc>), ApiError> {
+    let through = optional_instant(params.end.as_deref())?.unwrap_or_else(Utc::now);
+    let from = optional_instant(params.start.as_deref())?
+        .unwrap_or_else(|| through - chrono::Duration::hours(6));
+    Ok((from, through))
 }
 
 async fn label_values(
@@ -151,6 +188,12 @@ async fn label_values(
     Path(name): Path<String>,
     UrlQuery(params): UrlQuery<LabelParams>,
 ) -> ApiResult {
+    if let Some(gateway) = api.catalog.index() {
+        let (from, through) = label_window(&params)?;
+        let values = gateway.label_values(&name, from, through).await?;
+        return Ok(axum::Json(json!({ "status": "success", "data": values })));
+    }
+
     let start = optional_instant(params.start.as_deref())?;
     let end = optional_instant(params.end.as_deref())?;
 
@@ -173,6 +216,17 @@ async fn label_values(
     }
 
     Ok(axum::Json(json!({ "status": "success", "data": values })))
+}
+
+/// What a query would read, which the frontend's sharding middleware asks for
+/// before it plans anything.
+///
+/// Zero, deliberately: the middleware turns these bytes into a shard count, and
+/// a sharded query arrives carrying `__shard__` selectors that this engine does
+/// not implement. Zero means "one shard", which is the honest answer — a catalog
+/// that could report its size would have to answer shard selectors too.
+async fn index_stats() -> axum::Json<Value> {
+    axum::Json(json!({ "streams": 0, "chunks": 0, "bytes": 0, "entries": 0 }))
 }
 
 /// `/query`: an instant query, `time` being the instant.
@@ -293,11 +347,18 @@ fn parse(query: &str) -> std::result::Result<Expr, ApiError> {
     Parser::parse(query).map_err(ApiError::bad_request)
 }
 
+/// Case-insensitive, because both spellings are on the wire: a user writes
+/// `backward`, and Loki's query-frontend re-encodes it as `BACKWARD` — the
+/// name of the protobuf enum — before handing the query to a querier.
 fn direction(value: Option<&str>) -> std::result::Result<Direction, ApiError> {
-    match value {
-        None | Some("backward") => Ok(Direction::Backward),
-        Some("forward") => Ok(Direction::Forward),
-        Some(other) => Err(ApiError::bad_request(format!(
+    let Some(value) = value.filter(|text| !text.is_empty()) else {
+        return Ok(Direction::Backward);
+    };
+
+    match value.to_ascii_lowercase().as_str() {
+        "backward" => Ok(Direction::Backward),
+        "forward" => Ok(Direction::Forward),
+        other => Err(ApiError::bad_request(format!(
             "direction {other:?}: expected \"forward\" or \"backward\""
         ))),
     }

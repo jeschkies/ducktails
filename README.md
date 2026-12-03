@@ -125,9 +125,9 @@ Operators and literals:
 
 ### Server mode
 
-`ducktails serve` answers enough of Loki's HTTP API to browse logs in Grafana.
-Metric panels need the step grid below; after that, Loki's gRPC querier protocol
-would let it stand in for a querier.
+`ducktails serve` answers enough of Loki's HTTP API to browse logs in Grafana,
+and `ducktails querier` stands in for Loki's querier: it registers on Loki's
+query-scheduler and answers the queries a frontend queues there.
 
 - [x] `/ready`, `/status/buildinfo`, `/labels`, `/label/{name}/values`
 - [x] `/query` and `/query_range` for log queries — `streams`, which the output
@@ -135,9 +135,27 @@ would let it stand in for a querier.
 - [x] `/query_range` for metric queries: `matrix`, a sample per step
 - [x] A distroless image (`gcr.io/distroless/cc-debian12`) and a compose
       environment with Grafana, a log generator and the datasource provisioned
-- [ ] The gRPC querier protocol: `SchedulerForQuerier.QuerierLoop`, typed
-      `queryrange.QueryRequest` work, results returned to the frontend address
-      it hands over. A static scheduler address avoids needing dskit's ring.
+- [x] The gRPC querier protocol: `SchedulerForQuerier.QuerierLoop` to take work,
+      `FrontendForQuerier.QueryResult` to return it to the frontend address each
+      query names, and `NotifyQuerierShutdown` on the way out. A static scheduler
+      address avoids needing dskit's ring. What arrives is a serialised HTTP
+      request — `frontend.encoding` defaults to `json` — so the work runs through
+      the same router `serve` exposes, which needs no socket to be called.
+- [x] `/index/stats`, answering zero: the frontend's sharding middleware asks
+      before it plans, and a 404 there fails the whole query. Zero means one
+      shard, which is honest while `__shard__` selectors are unimplemented.
+- [x] `compose.loki.yaml`: Loki with no querier of its own — `write` ingesting,
+      `backend` running the scheduler, a query-frontend for Grafana to talk to,
+      and ducktails registered as the only querier.
+- [ ] `frontend.encoding=protobuf`: `queryrange.QueryRequest` and
+      `QueryResponse` instead of the HTTP envelope, which is the path Loki is
+      moving to. Answered 501 today, by name, rather than misread.
+- [ ] `stats.Stats` in the result, so the frontend's `summary` reflects what was
+      actually read rather than zeroes.
+- [ ] `/series`, `/index/volume`, `/index/volume_range` and the pattern
+      endpoints, which Grafana and the frontend ask for in richer setups. The
+      router names the path it does not serve, which is how the first two were
+      found.
 
 ### Instrumentation
 
@@ -168,6 +186,26 @@ stream label — so the planner resolves labels the same way whatever it is read
       shapes the engine works in, so a `Utf8` line and a millisecond timestamp
       read fine. Built on `ListingTable` with `ParquetFormat`, so listing,
       statistics pruning, projection and predicate pushdown come from DataFusion.
+- [x] **Loki's index**, through its index gateway: `loki://gateway:9095` asks
+      `LabelNamesForMetricName` and `LabelValuesForMetricName` what labels exist,
+      so `/labels` reports Loki's own rather than a file name. `GetChunkRef` and
+      `GetStats` are there for the read path below. The gateway only sees
+      *uploaded* index files and `head_manager.go` hardcodes a 15 minute
+      rotation, so freshly written streams take that long to appear — a querier
+      normally covers the gap by asking the ingesters, which is out of scope.
+- [ ] **Loki's chunks**: the objects those refs point at, decoded into Arrow one
+      chunk per partition, which is what makes `ducktails querier` answer with
+      Loki's data rather than whatever it was pointed at. A `?chunks=<store>`
+      parameter says where they live. Until then a `loki://` catalog answers the
+      label endpoints and refuses to scan, rather than answering a query with
+      nothing.
+- [ ] **Vortex** (`spikes/vortex`), measured before being believed — and then
+      measured again, because the first answer was wrong. On 200k log rows it
+      looks 5.9x faster than uncompressed Parquet on a line filter, but it is
+      spending 4.46ms of CPU against Parquet's 6.45ms to do it: the win is four
+      threads of its own, which `target_partitions` does not constrain. Per core
+      it is 1.45x, which is real but not on its own worth the DataFusion 56
+      upgrade it would need.
 - [ ] **Parquet from object storage** — `s3://` and friends, once the object
       store is registered from catalog config.
 - [ ] Hive-partitioned layouts (`env=prod/service=api/…`) as label columns, which

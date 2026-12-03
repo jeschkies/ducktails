@@ -1,0 +1,23 @@
+// Where a querier sends its answer: the frontend named in the request, not the
+// scheduler that queued it.
+//
+// `QueryResultRequest.stats` (field 3) is omitted — it is optional, and only
+// populated when the request asked for statistics, which this querier does not
+// yet collect.
+
+syntax = "proto3";
+
+package frontendv2pb;
+
+import "httpgrpc.proto";
+
+service FrontendForQuerier {
+  rpc QueryResult(QueryResultRequest) returns (QueryResultResponse) {}
+}
+
+message QueryResultRequest {
+  uint64 queryID = 1;
+  httpgrpc.HTTPResponse httpResponse = 2;
+}
+
+message QueryResultResponse {}

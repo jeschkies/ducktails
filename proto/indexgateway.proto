@@ -1,0 +1,101 @@
+// The querier's half of Loki's index-gateway protocol.
+//
+// The gateway is what a querier asks "which chunks cover this selector and this
+// window", so a catalog over Loki's storage needs no TSDB reader of its own. It
+// answers the label endpoints too, which is how `/labels` and
+// `/label/{name}/values` report Loki's own labels rather than a file name.
+//
+// A subset, hand-written for the same reason as `scheduler.proto`: Loki's
+// `logproto.proto` is three thousand lines and imports gogoproto to say this
+// much. Field numbers match it, which is all the wire cares about. Times are
+// milliseconds since the epoch, as `model.Time` is.
+//
+// Left out: `QueryIndex` (raw index rows, for a querier that reads TSDB
+// itself), `GetVolume`, and `GetShards` — a sharded query carries `__shard__`
+// selectors this engine does not implement.
+
+syntax = "proto3";
+
+package indexgatewaypb;
+
+service IndexGateway {
+  rpc GetChunkRef(GetChunkRefRequest) returns (GetChunkRefResponse) {}
+  rpc GetSeries(GetSeriesRequest) returns (GetSeriesResponse) {}
+  rpc LabelNamesForMetricName(LabelNamesForMetricNameRequest) returns (LabelResponse) {}
+  rpc LabelValuesForMetricName(LabelValuesForMetricNameRequest) returns (LabelResponse) {}
+  rpc GetStats(IndexStatsRequest) returns (IndexStatsResponse) {}
+}
+
+// One chunk in object storage. The key a chunk is stored under is built from
+// these, which is what makes a ref enough to fetch it.
+message ChunkRef {
+  uint64 fingerprint = 1;
+  string user_id = 2;
+  int64 from = 3;
+  int64 through = 4;
+  uint32 checksum = 5;
+}
+
+message GetChunkRefRequest {
+  int64 from = 1;
+  int64 through = 2;
+  // The selector as text — `{job="app"}` — which the gateway parses itself.
+  string matchers = 3;
+}
+
+message GetChunkRefResponse {
+  repeated ChunkRef refs = 1;
+}
+
+message GetSeriesRequest {
+  int64 from = 1;
+  int64 through = 2;
+  string matchers = 3;
+}
+
+message SeriesIdentifier {
+  repeated LabelPair labels = 2;
+}
+
+message LabelPair {
+  string key = 1;
+  string value = 2;
+}
+
+message GetSeriesResponse {
+  repeated SeriesIdentifier series = 1;
+}
+
+// `metric_name` is always empty for logs: it is Cortex's name for a metric, and
+// Loki keeps the field without using it.
+message LabelNamesForMetricNameRequest {
+  string metric_name = 1;
+  int64 from = 2;
+  int64 through = 3;
+  string matchers = 4;
+}
+
+message LabelValuesForMetricNameRequest {
+  string metric_name = 1;
+  string label_name = 2;
+  int64 from = 3;
+  int64 through = 4;
+  string matchers = 5;
+}
+
+message LabelResponse {
+  repeated string values = 1;
+}
+
+message IndexStatsRequest {
+  int64 from = 1;
+  int64 through = 2;
+  string matchers = 3;
+}
+
+message IndexStatsResponse {
+  uint64 streams = 1;
+  uint64 chunks = 2;
+  uint64 bytes = 3;
+  uint64 entries = 4;
+}

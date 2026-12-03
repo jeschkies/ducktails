@@ -1,0 +1,61 @@
+# Loki, with no querier of its own: ducktails answers the queries.
+#
+# Three targets rather than a single binary, because the point is the split —
+# `write` ingests, `backend` runs the query-scheduler that hands work out, and
+# `query-frontend` is what Grafana talks to.
+
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9095
+  log_level: warn
+
+common:
+  path_prefix: /loki
+  replication_factor: 1
+  # The frontend refuses to start without one: it asks the compactor which
+  # delete requests to filter query results against.
+  compactor_address: http://loki-backend:3100
+  ring:
+    kvstore:
+      store: memberlist
+  # A shared volume rather than object storage: the write target puts chunks and
+  # index files there, the backend's index-gateway and compactor read them, and
+  # `object_store` reads `file://` as happily as `s3://` when ducktails comes to
+  # read the chunks itself.
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+
+memberlist:
+  join_members:
+    - loki-write
+    - loki-backend
+    - loki-frontend
+
+schema_config:
+  configs:
+    - from: 2024-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+# A static address, so the frontend needs no ring to find the scheduler — and
+# neither does ducktails. Loki only turns `use_scheduler_ring` on when it finds
+# no address configured anywhere.
+frontend:
+  scheduler_address: loki-backend:9095
+
+# Flush early. Nothing here queries the ingesters, so a chunk that has not
+# reached the store cannot be read — see the compose file's note.
+ingester:
+  chunk_idle_period: 1m
+  max_chunk_age: 5m
+
+limits_config:
+  reject_old_samples: false

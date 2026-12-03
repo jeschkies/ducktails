@@ -5,9 +5,12 @@
 
 pub mod catalog;
 pub mod error;
+pub mod index_gateway;
 pub mod output;
 pub mod parser;
 pub mod plan;
+pub mod proto;
+pub mod querier;
 pub mod query;
 pub mod scanner;
 pub mod server;
