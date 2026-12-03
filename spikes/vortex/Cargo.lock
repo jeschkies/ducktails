@@ -4486,6 +4486,7 @@ dependencies = [
  "arrow",
  "datafusion",
  "futures",
+ "libc",
  "parquet",
  "tokio",
  "vortex",

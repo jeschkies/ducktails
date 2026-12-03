@@ -199,10 +199,13 @@ stream label — so the planner resolves labels the same way whatever it is read
       parameter says where they live. Until then a `loki://` catalog answers the
       label endpoints and refuses to scan, rather than answering a query with
       nothing.
-- [ ] **Vortex** (`spikes/vortex`), measured before being believed: on 200k log
-      rows it beats *uncompressed* Parquet 5.9x on a line filter and 1.65x on a
-      full scan of the line, ties on a group-by, and writes a file 2.3x the size
-      of a zstd Parquet one. It needs DataFusion 56, where this is on 55.
+- [ ] **Vortex** (`spikes/vortex`), measured before being believed — and then
+      measured again, because the first answer was wrong. On 200k log rows it
+      looks 5.9x faster than uncompressed Parquet on a line filter, but it is
+      spending 4.46ms of CPU against Parquet's 6.45ms to do it: the win is four
+      threads of its own, which `target_partitions` does not constrain. Per core
+      it is 1.45x, which is real but not on its own worth the DataFusion 56
+      upgrade it would need.
 - [ ] **Parquet from object storage** — `s3://` and friends, once the object
       store is registered from catalog config.
 - [ ] Hive-partitioned layouts (`env=prod/service=api/…`) as label columns, which

@@ -26,7 +26,11 @@ const RUNS: usize = 5;
 
 /// The benchmark fixture from ducktails, as a table: a logfmt line per row, with
 /// the values that vary in the same places.
-fn batches(rows: usize) -> Vec<RecordBatch> {
+///
+/// `entropy` appends a high-entropy tail to every line. Real logs are templated,
+/// which is what a dictionary or FSST-style encoding feeds on, so the question
+/// is how much of any win survives when the bytes do not repeat.
+fn batches(rows: usize, entropy: bool) -> Vec<RecordBatch> {
     let schema = Arc::new(Schema::new(vec![
         Field::new(
             "timestamp",
@@ -49,10 +53,22 @@ fn batches(rows: usize) -> Vec<RecordBatch> {
             let level = if i % 10 == 0 { "error" } else { "info" };
             let service = ["api", "worker", "web"][i % 3];
             times.push(start + (i as i64) * 1_000_000_000);
-            lines.push(format!(
+            let mut line = format!(
                 "level={level} service={service} caller=handler.go:{i} \
                  msg=\"request {i} completed in a reasonable time\" status=200 duration=12ms"
-            ));
+            );
+            if entropy {
+                // xorshift, so the tail is incompressible without a dependency.
+                let mut state = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                line.push_str(" trace=");
+                for _ in 0..32 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    line.push(char::from(b'a' + (state % 26) as u8));
+                }
+            }
+            lines.push(line);
             services.push(service);
         }
 
@@ -101,6 +117,20 @@ fn without_header(rendered: &str) -> String {
         .join("\n")
 }
 
+/// User CPU time so far, across every thread of the process.
+///
+/// Wall time alone cannot tell a faster scan from a wider one: a format whose
+/// reader spawns its own threads looks quick while burning more CPU, and
+/// DataFusion's `target_partitions` does not constrain it.
+fn cpu_ms() -> f64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    usage.ru_utime.tv_sec as f64 * 1e3
+        + usage.ru_utime.tv_usec as f64 / 1e3
+        + usage.ru_stime.tv_sec as f64 * 1e3
+        + usage.ru_stime.tv_usec as f64 / 1e3
+}
+
 /// Best of `RUNS`, so a cold page cache or a scheduler hiccup does not decide
 /// the answer.
 async fn time(ctx: &SessionContext, sql: &str) -> (f64, String) {
@@ -139,7 +169,11 @@ async fn main() {
     let plain = dir.join("plain.parquet").to_string_lossy().into_owned();
     let vortex = dir.join("logs.vortex").to_string_lossy().into_owned();
 
-    let batches = batches(rows);
+    let entropy = std::env::args().any(|arg| arg == "--entropy");
+    let batches = batches(rows, entropy);
+    if entropy {
+        println!("with an incompressible tail on every line");
+    }
     // Two Parquet arms: compression is the obvious confounder, since a scan that
     // decompresses pays for it and one that does not, does not.
     let zstd_bytes = write_parquet(
@@ -169,7 +203,16 @@ async fn main() {
     // Two registrations, because `STORED AS vortex` resolves in two steps: the
     // table factory by name, which then looks the file format up by extension.
     let mut state = datafusion::execution::SessionStateBuilder::new()
-        .with_config(SessionConfig::new().with_target_partitions(1))
+        .with_config(
+            SessionConfig::new()
+                .with_target_partitions(1)
+                // Off by default, which is the whole difference on a line
+                // filter: without it the scan materialises every string and a
+                // `FilterExec` above it does the work, where Vortex's own scan
+                // takes the predicate. Turning it on is what makes the two arms
+                // comparable.
+                .set_bool("datafusion.execution.parquet.pushdown_filters", true),
+        )
         .with_default_features()
         .with_table_factory(
             "VORTEX".to_string(),
@@ -194,12 +237,67 @@ async fn main() {
     .await
     .expect("register vortex");
 
+    // Where does each arm put the filter? A scan that prunes is a different
+    // thing from a scan that materialises everything and filters afterwards.
+    for table in ["p", "u", "v"] {
+        let explain = ctx
+            .sql(&format!(
+                "EXPLAIN SELECT count(*) FROM {table} WHERE line LIKE '%level=error%'"
+            ))
+            .await
+            .expect("explain")
+            .collect()
+            .await
+            .expect("explain");
+        let text = arrow::util::pretty::pretty_format_batches(&explain).expect("render");
+        let text = text.to_string();
+        let physical: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("Exec") || line.contains("DataSource"))
+            .collect();
+        println!("\n  {table}: {}", physical.join("\n     "));
+    }
+
     let queries = [
         ("line filter   ", "SELECT count(*) FROM {} WHERE line LIKE '%level=error%'"),
+        // Selectivity: if the win comes from not materialising rows the filter
+        // rejects, a predicate matching nothing should be fastest and one
+        // matching everything should be slowest.
+        ("  matches 0%  ", "SELECT count(*) FROM {} WHERE line LIKE '%no-such-thing%'"),
+        ("  matches 100%", "SELECT count(*) FROM {} WHERE line LIKE '%level=%'"),
+        // The same filter against a narrow column, where materialising is cheap
+        // whatever the format.
+        ("label filter  ", "SELECT count(*) FROM {} WHERE service = 'api'"),
+        // The FSST kernel only pushes `prefix%` and `%needle%` down to the
+        // compressed codes, and refuses case-insensitive patterns outright. If
+        // the win comes from that DFA, these two should fall back to decoding
+        // and land near Parquet.
+        (" suffix only  ", "SELECT count(*) FROM {} WHERE line LIKE '%duration=12ms'"),
+        (" ignoring case", "SELECT count(*) FROM {} WHERE line ILIKE '%LEVEL=ERROR%'"),
         ("count by label", "SELECT service, count(*) FROM {} GROUP BY service ORDER BY service"),
         ("scan the line ", "SELECT count(length(line)) FROM {}"),
         ("one row       ", "SELECT line FROM {} WHERE timestamp = '2026-11-28T00:00:00Z'"),
     ];
+
+    // `--only <table>` runs one arm, so an external timer can compare CPU time
+    // against wall time: a scan using threads of its own would show the two
+    // diverging, which `target_partitions=1` does not constrain.
+    if let Some(only) = std::env::args()
+        .skip_while(|arg| arg != "--only")
+        .nth(1)
+    {
+        let sql = format!("SELECT count(*) FROM {only} WHERE line LIKE '%level=error%'");
+        // Warm, then measure wall and CPU over the same twenty runs.
+        let _ = time(&ctx, &sql).await;
+        let (wall, cpu) = (Instant::now(), cpu_ms());
+        for _ in 0..20 {
+            ctx.sql(&sql).await.expect("sql").collect().await.expect("run");
+        }
+        let wall = wall.elapsed().as_secs_f64() * 1e3 / 20.0;
+        let cpu = (cpu_ms() - cpu) / 20.0;
+        println!("  {only}: {wall:.2} ms wall, {cpu:.2} ms cpu  ({:.1} threads' worth)", cpu / wall);
+        return;
+    }
 
     println!(
         "\n  {:<16}{:>11}{:>12}{:>11}{:>10}",
@@ -246,3 +344,4 @@ async fn write_vortex(path: &str, batches: &[RecordBatch]) -> u64 {
 
     std::fs::metadata(path).expect("metadata").len()
 }
+

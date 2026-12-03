@@ -14,6 +14,7 @@ publish = false
 arrow = "60"
 datafusion = "56"
 futures = "0.3.34"
+libc = "0.2.191"
 parquet = "60"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
 vortex = "0.96"
