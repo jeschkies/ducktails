@@ -128,13 +128,28 @@ shape            engine         req/s     Mlines/s     p95 ms      cpu s  cpu s/
   both sides rather than on.
 - Only `/loki/api/v1/query_range` is compared: it is the route both paths
   implement and the one querytee knows how to diff.
-- **Series identity differs on metric shapes.** An ungrouped
-  `count_over_time({env="prod"}[5m])` is 94 series here and 9,945 in Loki, and
-  both are right by their own lights: Loki counts structured metadata as part of
-  a series, and the generator attaches `trace_id` and `span_id` per entry, so it
-  fans out per trace. ducktails does not implement structured metadata, so it
-  reports one series per stream — which is the 94 that Loki's own `/series`
-  endpoint returns. Group explicitly (`sum by (env)`) to compare like with like.
+- **Structured metadata is the whole of the difference**, and `run.sh diff`
+  measures it. Over a ten minute window the two paths return:
+
+  | shape | lines | grouping |
+  |---|---|---|
+  | `{env="prod"}` | identical, 2817 | 2059 streams vs 94 |
+  | `{env="prod"} \|= "error"` | identical, 689 | 491 vs 79 |
+  | `{env="prod"} \| logfmt \| level="error"` | **differ: 710 vs 204** | 539 vs 28 |
+  | `sum by (env) (count_over_time(…[5m]))` | identical | identical |
+  | `sum by (env) (count_over_time(… \| logfmt [5m]))` | identical | identical |
+
+  The generator attaches `level`, `detected_level`, `trace_id`, `span_id` and
+  `resource_*` to every entry as structured metadata, and in Loki those are part
+  of a stream's labels. So Loki splits the same lines across many more streams,
+  and — the one that costs results — a label filter can match them: Loki returns
+  506 lines we do not, including syslog lines like `<14>host-70 systemd[9652]:
+  Starting service...` where `| logfmt | level="error"` matches metadata rather
+  than anything in the line. ducktails skips those symbols by their length while
+  decoding, so it parses no `level` and drops the entry.
+
+  On raw data — selectors, line filters, and any aggregate with an explicit
+  `by (…)` — the two agree exactly, values included.
 - `run.sh calibrate` reports **zero lines for `count_over_time`**, because Loki's
   `totalLinesProcessed` is not populated the same way for metric queries. Until
   that is sorted, the per-line figures for metric shapes are not meaningful —

@@ -199,9 +199,17 @@ stream label — so the planner resolves labels the same way whatever it is read
       from the object's own JSON header, since a `GetChunkRef` answer carries
       fingerprints and no labels. A chunk is one partition, which is the unit the
       index hands out.
-- [ ] Chunks beyond gzip and none: Loki can write snappy, zstd, flate and four
-      sizes of lz4, which name themselves in the error until someone configures
-      one.
+- [ ] **Structured metadata**, which is the only thing a benchmark against
+      Loki's own querier found the two disagreeing about. Loki attaches labels to
+      an *entry* rather than a stream, counts them in a series' identity, and
+      lets a label filter match them: against Loki's benchmark corpus,
+      `| logfmt | level="error"` returns 710 lines there and 204 here, because
+      `level` is metadata on entries whose lines are not logfmt at all. The
+      decoder already walks past those symbols by their length — resolving them
+      means reading the chunk's symbol table.
+- [ ] Chunks beyond gzip, snappy and none: Loki can also write zstd, flate and
+      four sizes of lz4, which name themselves in the error until someone
+      configures one.
 - [ ] Streaming chunks rather than fetching them while planning, which is what
       `LogTable` does for files too — a query currently holds every chunk it
       touches in memory at once.

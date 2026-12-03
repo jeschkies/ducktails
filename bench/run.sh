@@ -4,7 +4,8 @@
 #   bench/run.sh generate [SIZE]   write the corpus (needs a Loki checkout)
 #   bench/run.sh compact           make the corpus readable by a deployment
 #   bench/run.sh up                start both read paths
-#   bench/run.sh compare           phase 1: do the two agree?
+#   bench/run.sh compare           phase 1: do the two agree? (needs querytee)
+#   bench/run.sh diff [SHAPE]      the same question without querytee
 #   bench/run.sh calibrate         how many lines each shape reads
 #   bench/run.sh measure [SHAPE]   phase 2: throughput, CPU and memory
 #   bench/run.sh down
@@ -35,6 +36,10 @@ SHAPES=(selector line_filter logfmt_filter count_over_time sum_by)
 # two engines returning nothing.
 START="${START:-1704067200}"   # 2024-01-01T00:00:00Z
 END="${END:-1704153600}"       # 2024-01-02T00:00:00Z
+# A narrower window for the comparison: both sides must return *everything* for
+# a set comparison to mean anything, and the whole day exceeds any sane limit.
+DIFF_START="${DIFF_START:-1704103200}"
+DIFF_END="${DIFF_END:-1704103800}"
 SELECTOR="${SELECTOR:-{env=\"prod\"\}}" 
 
 generate() {
@@ -185,6 +190,22 @@ sample_memory() {  # sample_memory <container> <outfile>
   done
 }
 
+# querytee compares responses for us, but it is published for amd64 only. This
+# asks the same question anywhere, and says separately whether the *lines* agree
+# and whether the two sides grouped them alike — which they do not, and should
+# not: Loki's stream labels include structured metadata that ducktails does not
+# implement.
+diff() {
+  local shapes=("$@")
+  [ ${#shapes[@]} -gt 0 ] || shapes=("${SHAPES[@]}")
+
+  for shape in "${shapes[@]}"; do
+    echo "== $shape: $(query_for "$shape")"
+    python3 compare.py "$(query_for "$shape")" "$DIFF_START" "$DIFF_END" \
+      "${LIMIT:-5000}" "${STEP:-60}"
+  done
+}
+
 measure() {
   local shapes=("$@")
   [ ${#shapes[@]} -gt 0 ] || shapes=("${SHAPES[@]}")
@@ -274,6 +295,7 @@ case "${1:-}" in
   down)     down ;;
   compare)  compare ;;
   calibrate) calibrate ;;
+  diff)     shift; diff "$@" ;;
   measure)  shift; measure "$@" ;;
   *) sed -n '2,12p' "$0" ;;
 esac
