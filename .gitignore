@@ -30,3 +30,7 @@ dhat-heap.json
 
 # Written by scripts/alloc-flamegraph.sh.
 dhat-*.svg
+
+# The benchmark corpus: gigabytes of generated chunks.
+bench/data/
+bench/lines.env
