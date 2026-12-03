@@ -1,0 +1,107 @@
+# Two read paths over one corpus, so the only variable is the querier.
+#
+#   bench/run.sh            # generate, start, compare, measure
+#
+# Path A is Loki's own querier, path B is ducktails. Each gets its own
+# query-frontend and query-scheduler, because a scheduler hands a query to
+# whichever querier is free — with both registered on one scheduler you cannot
+# say who answered. Everything else is shared: one index gateway, one store, one
+# config file.
+#
+# `querytee` fans a query to both paths and compares the answers. It is for
+# correctness and paired latency only: it waits for every backend, so under load
+# the two engines share queueing and neither saturates alone. Throughput is
+# measured separately, one engine at a time, in `run.sh`.
+name: ducktails-bench
+
+x-loki: &loki
+  image: grafana/loki:3.5.8
+  volumes:
+    - ./loki.yaml:/etc/loki/loki.yaml:ro
+    - ./data/storage:/store:ro
+  # The corpus is read-only; everything Loki writes is scratch. World-writable
+  # because the image runs as uid 10001 and a tmpfs is root's by default.
+  tmpfs:
+    - /loki:mode=1777
+
+services:
+  # Shared by both paths: the index is the same lookup either way.
+  index-gateway:
+    <<: *loki
+    command: ["-config.file=/etc/loki/loki.yaml", "-target=index-gateway"]
+
+  # ---- path A: Loki's querier ------------------------------------------------
+  scheduler-a:
+    <<: *loki
+    command: ["-config.file=/etc/loki/loki.yaml", "-target=query-scheduler"]
+
+  frontend-a:
+    <<: *loki
+    command:
+      - "-config.file=/etc/loki/loki.yaml"
+      - "-target=query-frontend"
+      - "-frontend.scheduler-address=scheduler-a:9095"
+    ports: ["3101:3100"]
+    depends_on: [scheduler-a]
+
+  querier-a:
+    <<: *loki
+    command:
+      - "-config.file=/etc/loki/loki.yaml"
+      - "-target=querier"
+      - "-querier.scheduler-address=scheduler-a:9095"
+    depends_on: [scheduler-a, index-gateway]
+    # Pinned, so neither engine can win by spawning more threads than the other.
+    cpuset: "${CPUSET_A:-0-3}"
+
+  # ---- path B: ducktails -----------------------------------------------------
+  scheduler-b:
+    <<: *loki
+    command: ["-config.file=/etc/loki/loki.yaml", "-target=query-scheduler"]
+
+  frontend-b:
+    <<: *loki
+    command:
+      - "-config.file=/etc/loki/loki.yaml"
+      - "-target=query-frontend"
+      - "-frontend.scheduler-address=scheduler-b:9095"
+    ports: ["3102:3100"]
+    depends_on: [scheduler-b]
+
+  ducktails:
+    build: ..
+    image: ducktails:bench
+    command:
+      - querier
+      # `labels_since`: the corpus is 2024 data, so "what labels exist recently"
+      # finds nothing and the catalog would open with no columns to select on.
+      - loki://index-gateway:9095?chunks=file:///store&tenant=fake&labels_since=1095d
+      - --scheduler-address
+      - scheduler-b:9095
+      - --max-concurrent
+      - "4"
+    volumes:
+      - ./data/storage:/store:ro
+    depends_on: [scheduler-b, index-gateway]
+    # The gateway may take longer to come up than the retry window inside
+    # `LokiTable::open`; let Docker do the waiting rather than lengthening it.
+    restart: on-failure
+    cpuset: "${CPUSET_B:-4-7}"
+
+  # ---- the comparison ---------------------------------------------------------
+  # Published for amd64 only, which is what the benchmark box is. On Apple
+  # silicon it needs `platform: linux/amd64` and emulation, which is fine for a
+  # smoke test and useless for timings.
+  querytee:
+    image: grafana/loki-query-tee:3.5.8
+    command:
+      - "-backend.endpoints=http://frontend-a:3100,http://frontend-b:3100"
+      # By hostname: whose response the client gets, and what the other is
+      # compared against.
+      - "-backend.preferred=frontend-a"
+      - "-proxy.compare-responses=true"
+      - "-proxy.compare-instrument=true"
+      - "-server.service-port=8080"
+      - "-server.metrics-port=9900"
+    ports: ["8080:8080", "9900:9900"]
+    depends_on: [frontend-a, frontend-b]
