@@ -193,12 +193,20 @@ stream label — so the planner resolves labels the same way whatever it is read
       *uploaded* index files and `head_manager.go` hardcodes a 15 minute
       rotation, so freshly written streams take that long to appear — a querier
       normally covers the gap by asking the ingesters, which is out of scope.
-- [ ] **Loki's chunks**: the objects those refs point at, decoded into Arrow one
-      chunk per partition, which is what makes `ducktails querier` answer with
-      Loki's data rather than whatever it was pointed at. A `?chunks=<store>`
-      parameter says where they live. Until then a `loki://` catalog answers the
-      label endpoints and refuses to scan, rather than answering a query with
-      nothing.
+- [x] **Loki's chunks**: `?chunks=file:///loki/chunks` reads the objects those
+      refs point at — the storage envelope, the block index, gzip blocks, and
+      lines as `Utf8View` into the decompressed block. The stream's labels come
+      from the object's own JSON header, since a `GetChunkRef` answer carries
+      fingerprints and no labels. A chunk is one partition, which is the unit the
+      index hands out.
+- [ ] Chunks beyond gzip and none: Loki can write snappy, zstd, flate and four
+      sizes of lz4, which name themselves in the error until someone configures
+      one.
+- [ ] Streaming chunks rather than fetching them while planning, which is what
+      `LogTable` does for files too — a query currently holds every chunk it
+      touches in memory at once.
+- [ ] Chunks from object storage, once credentials come from catalog config
+      rather than a URL.
 - [ ] **Vortex** (`spikes/vortex`), measured before being believed — and then
       measured again, because the first answer was wrong. On 200k log rows it
       looks 5.9x faster than uncompressed Parquet on a line filter, but it is

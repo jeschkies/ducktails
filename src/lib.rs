@@ -4,8 +4,11 @@
 //! `main.rs`.
 
 pub mod catalog;
+pub mod chunk;
+pub mod chunk_store;
 pub mod error;
 pub mod index_gateway;
+pub mod loki_table;
 pub mod output;
 pub mod parser;
 pub mod plan;

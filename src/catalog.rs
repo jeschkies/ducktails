@@ -24,7 +24,9 @@ use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::context::SessionState;
 use datafusion::logical_expr::{Expr as DfExpr, LogicalPlanBuilder, cast, col, lit};
 
+use crate::chunk_store::ChunkStore;
 use crate::index_gateway::{DEFAULT_TENANT, IndexGateway};
+use crate::loki_table::LokiTable;
 use crate::table::{LABELS, LINE, LogTable, TIMESTAMP, is_label, labels_type};
 
 /// A resolved source: a name for `EXPLAIN` output and something to scan.
@@ -40,12 +42,13 @@ enum Kind {
     Files(Arc<LogTable>),
     /// A Parquet dataset that already has `timestamp` and `line` columns.
     Parquet(Arc<ListingTable>),
-    /// Loki's own storage, reached through its index gateway.
-    ///
-    /// The gateway answers which chunks a selector touches and what labels
-    /// exist; reading the chunks themselves is not implemented yet, so this
-    /// catalog answers the label endpoints and refuses to scan.
-    Loki(IndexGateway),
+    /// Loki's own storage: the index gateway for what to read, and the chunk
+    /// store for the reading. Without `?chunks=` there is nowhere to read
+    /// from, so the catalog answers the label endpoints and refuses to scan.
+    Loki {
+        gateway: IndexGateway,
+        table: Option<Arc<LokiTable>>,
+    },
 }
 
 impl Catalog {
@@ -67,29 +70,34 @@ impl Catalog {
     /// bare-path case working as it always has.
     pub async fn open(source: &str, state: &SessionState) -> Result<Self> {
         match source.split_once("://") {
-            Some(("loki", address)) => Self::loki(source, address),
+            Some(("loki", address)) => Self::loki(source, address).await,
             Some((scheme, _)) => Self::parquet(source, scheme, state).await,
             None => Ok(Self::files(source)),
         }
     }
 
-    /// `loki://<index gateway host:port>[?tenant=<id>]`.
+    /// `loki://<index gateway host:port>[?chunks=<url>][&tenant=<id>]`.
     ///
     /// The tenant defaults to `fake`, which is what Loki uses when
-    /// `auth_enabled` is off and what its own components send.
-    fn loki(source: &str, address: &str) -> Result<Self> {
+    /// `auth_enabled` is off and what its own components send. Without `chunks`
+    /// the catalog knows what exists but has nothing to read.
+    async fn loki(source: &str, address: &str) -> Result<Self> {
         let (address, query) = match address.split_once('?') {
             Some((address, query)) => (address, query),
             None => (address, ""),
         };
 
         let mut tenant = DEFAULT_TENANT;
+        let mut chunks = None;
+        // `split_once`, so a `chunks=file:///loki/chunks` value keeps its own
+        // `=` and `/` characters.
         for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
             match parameter.split_once('=') {
                 Some(("tenant", value)) => tenant = value,
+                Some(("chunks", value)) => chunks = Some(value),
                 _ => {
                     return Err(DataFusionError::Plan(format!(
-                        "{source:?}: unknown parameter {parameter:?}, expected tenant"
+                        "{source:?}: unknown parameter {parameter:?}, expected chunks or tenant"
                     )));
                 }
             }
@@ -101,9 +109,17 @@ impl Catalog {
             )));
         }
 
+        let gateway = IndexGateway::new(address, tenant)?;
+        let table = match chunks {
+            Some(chunks) => Some(Arc::new(
+                LokiTable::open(gateway.clone(), ChunkStore::open(chunks)?).await?,
+            )),
+            None => None,
+        };
+
         Ok(Self {
             name: source.to_string(),
-            kind: Kind::Loki(IndexGateway::new(address, tenant)?),
+            kind: Kind::Loki { gateway, table },
         })
     }
 
@@ -114,7 +130,7 @@ impl Catalog {
     /// the table's.
     pub fn index(&self) -> Option<&IndexGateway> {
         match &self.kind {
-            Kind::Loki(gateway) => Some(gateway),
+            Kind::Loki { gateway, .. } => Some(gateway),
             _ => None,
         }
     }
@@ -155,11 +171,17 @@ impl Catalog {
                 let source = provider_as_source(Arc::clone(table) as Arc<_>);
                 LogicalPlanBuilder::scan(reference, source, None)?.project(mapping)
             }
-            // The gateway says which chunks to read; reading them is the next
-            // step. Saying so beats answering a query with nothing, which is
-            // what an empty scan would do.
-            Kind::Loki(_) => Err(DataFusionError::NotImplemented(
-                "reading Loki's chunks: this catalog answers the label endpoints only".to_string(),
+            Kind::Loki {
+                table: Some(table), ..
+            } => {
+                let source = provider_as_source(Arc::clone(table) as Arc<_>);
+                LogicalPlanBuilder::scan(reference, source, None)
+            }
+            // Saying so beats answering a query with nothing, which is what an
+            // empty scan would do.
+            Kind::Loki { table: None, .. } => Err(DataFusionError::Plan(
+                "this source has no chunks to read: add ?chunks=<url> to query its lines"
+                    .to_string(),
             )),
         }
     }

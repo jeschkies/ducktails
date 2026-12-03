@@ -9,12 +9,14 @@
 # over gRPC. No HTTP request ever reaches ducktails, which is why it binds no
 # port here.
 #
-# WHERE THE ANSWERS COME FROM: ducktails reads `/logs/app.log` directly, the same
-# file promtail is pushing into Loki. It does not yet read Loki's chunks — that
-# is the next milestone, an index-gateway catalog — so this environment proves
-# the protocol, not the storage. Expect the two sides to agree on content and to
-# disagree about labels: Loki's stream labels come from promtail, ducktails' from
-# the file name and `| logfmt`.
+# WHERE THE ANSWERS COME FROM: Loki's own storage. The index gateway says which
+# chunks a query touches and the chunks come off the shared volume, so the labels
+# are promtail's and the lines are the ones Loki ingested.
+#
+# Nothing here queries the ingesters, so the newest lines are invisible until
+# they are flushed — `chunk_idle_period` is set to a minute to keep that window
+# short. Labels take longer still: the index gateway only sees *uploaded* index
+# files, and Loki rotates its TSDB head every 15 minutes, hardcoded.
 name: ducktails-loki
 
 services:
@@ -99,14 +101,16 @@ services:
     image: ducktails:local
     command:
       - querier
-      - /logs/*.log
+      - loki://loki-backend:9095?chunks=file:///loki/chunks
       - --scheduler-address
       - loki-backend:9095
     volumes:
-      - logs:/logs:ro
+      # Loki's chunks, read-only: the index says which to read, this is where
+      # they are. An object store would need no volume at all.
+      - loki:/loki:ro
     depends_on:
       - loki-backend
-      - loggen
+      - promtail
 
   grafana:
     image: grafana/grafana:13.0.14
