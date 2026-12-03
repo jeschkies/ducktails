@@ -11,6 +11,7 @@
 //! provider turns back into a Loki selector.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
@@ -33,13 +34,17 @@ use crate::table::{TIMESTAMP, labels_type, log_schema};
 ///
 /// A schema is fixed when the catalog opens, where a query's window is not known
 /// yet; a day is long enough to find the labels a live stream has and short
-/// enough that the index can answer it.
-const SCHEMA_WINDOW: chrono::TimeDelta = chrono::TimeDelta::days(1);
+/// enough that the index can answer it. A store whose data is older than that —
+/// a benchmark corpus, an archive — needs `?labels_since=` to say so, or it
+/// opens with no labels at all and every selector fails.
+pub const DEFAULT_LABELS_SINCE: chrono::TimeDelta = chrono::TimeDelta::days(1);
 
 #[derive(Debug)]
 pub struct LokiTable {
     gateway: IndexGateway,
     chunks: ChunkStore,
+    /// How far back the schema's labels were read from.
+    labels_since: chrono::TimeDelta,
     schema: SchemaRef,
     /// The label columns, in schema order, so a chunk's own labels can be
     /// matched onto them.
@@ -48,11 +53,29 @@ pub struct LokiTable {
 
 impl LokiTable {
     /// Asks the index what labels exist and builds the schema around them.
-    pub async fn open(gateway: IndexGateway, chunks: ChunkStore) -> Result<Self> {
+    ///
+    /// Retries, because a querier is usually started *beside* its gateway rather
+    /// than after it: in a compose file or a Kubernetes rollout the two come up
+    /// together, and failing on the first refused connection would let the start
+    /// order decide whether the process lives.
+    pub async fn open(
+        gateway: IndexGateway,
+        chunks: ChunkStore,
+        labels_since: chrono::TimeDelta,
+    ) -> Result<Self> {
         let through = Utc::now();
-        let labels = gateway
-            .label_names(through - SCHEMA_WINDOW, through)
-            .await?;
+        let mut backoff = Duration::from_millis(250);
+        let labels = loop {
+            match gateway.label_names(through - labels_since, through).await {
+                Ok(labels) => break labels,
+                Err(e) if backoff <= Duration::from_secs(8) => {
+                    eprintln!("ducktails: waiting for the index gateway: {e}");
+                    tokio::time::sleep(backoff).await;
+                    backoff *= 2;
+                }
+                Err(e) => return Err(e),
+            }
+        };
 
         // The canonical three, then a column per label, as every other catalog
         // presents them.
@@ -72,6 +95,7 @@ impl LokiTable {
         Ok(Self {
             gateway,
             chunks,
+            labels_since,
             schema: Arc::new(Schema::new(fields)),
             labels,
         })
@@ -115,9 +139,8 @@ impl LokiTable {
 /// The window a scan covers, read off the timestamp filters.
 ///
 /// Loki's index needs one — "every chunk ever" is not a question it will answer
-/// — so a query without bounds gets the schema window, which is what the label
-/// endpoints use.
-fn window(filters: &[Expr]) -> (DateTime<Utc>, DateTime<Utc>) {
+/// — so a query without bounds gets the same span the labels came from.
+fn window(filters: &[Expr], since: chrono::TimeDelta) -> (DateTime<Utc>, DateTime<Utc>) {
     let mut from = None;
     let mut through = None;
 
@@ -138,7 +161,7 @@ fn window(filters: &[Expr]) -> (DateTime<Utc>, DateTime<Utc>) {
     }
 
     let through = through.unwrap_or_else(Utc::now);
-    (from.unwrap_or(through - SCHEMA_WINDOW), through)
+    (from.unwrap_or(through - since), through)
 }
 
 #[async_trait]
@@ -168,7 +191,7 @@ impl TableProvider for LokiTable {
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let (from, through) = window(filters);
+        let (from, through) = window(filters, self.labels_since);
         let refs = self
             .gateway
             .chunk_refs(&self.selector(filters), from, through)

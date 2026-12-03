@@ -26,8 +26,9 @@ use datafusion::logical_expr::{Expr as DfExpr, LogicalPlanBuilder, cast, col, li
 
 use crate::chunk_store::ChunkStore;
 use crate::index_gateway::{DEFAULT_TENANT, IndexGateway};
-use crate::loki_table::LokiTable;
+use crate::loki_table::{DEFAULT_LABELS_SINCE, LokiTable};
 use crate::table::{LABELS, LINE, LogTable, TIMESTAMP, is_label, labels_type};
+use crate::units::parse_duration;
 
 /// A resolved source: a name for `EXPLAIN` output and something to scan.
 pub struct Catalog {
@@ -76,7 +77,7 @@ impl Catalog {
         }
     }
 
-    /// `loki://<index gateway host:port>[?chunks=<url>][&tenant=<id>]`.
+    /// `loki://<gateway host:port>[?chunks=<url>][&tenant=<id>][&labels_since=<duration>]`.
     ///
     /// The tenant defaults to `fake`, which is what Loki uses when
     /// `auth_enabled` is off and what its own components send. Without `chunks`
@@ -89,15 +90,29 @@ impl Catalog {
 
         let mut tenant = DEFAULT_TENANT;
         let mut chunks = None;
+        let mut labels_since = DEFAULT_LABELS_SINCE;
         // `split_once`, so a `chunks=file:///loki/chunks` value keeps its own
         // `=` and `/` characters.
         for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
             match parameter.split_once('=') {
                 Some(("tenant", value)) => tenant = value,
                 Some(("chunks", value)) => chunks = Some(value),
+                // A store whose newest data is older than a day — an archive, a
+                // benchmark corpus — has no labels "recently", and a catalog
+                // with no labels refuses every selector.
+                Some(("labels_since", value)) => {
+                    labels_since = parse_duration(value)
+                        .and_then(|duration| chrono::TimeDelta::from_std(duration).ok())
+                        .ok_or_else(|| {
+                            DataFusionError::Plan(format!(
+                                "{source:?}: labels_since {value:?} is not a duration"
+                            ))
+                        })?;
+                }
                 _ => {
                     return Err(DataFusionError::Plan(format!(
-                        "{source:?}: unknown parameter {parameter:?}, expected chunks or tenant"
+                        "{source:?}: unknown parameter {parameter:?}, \
+                         expected chunks, tenant or labels_since"
                     )));
                 }
             }
@@ -112,7 +127,7 @@ impl Catalog {
         let gateway = IndexGateway::new(address, tenant)?;
         let table = match chunks {
             Some(chunks) => Some(Arc::new(
-                LokiTable::open(gateway.clone(), ChunkStore::open(chunks)?).await?,
+                LokiTable::open(gateway.clone(), ChunkStore::open(chunks)?, labels_since).await?,
             )),
             None => None,
         };
