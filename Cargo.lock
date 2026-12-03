@@ -1607,6 +1607,7 @@ dependencies = [
  "dhat",
  "divan",
  "flate2",
+ "futures",
  "glob",
  "http-body-util",
  "object_store",
