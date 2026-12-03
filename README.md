@@ -199,14 +199,20 @@ stream label — so the planner resolves labels the same way whatever it is read
       from the object's own JSON header, since a `GetChunkRef` answer carries
       fingerprints and no labels. A chunk is one partition, which is the unit the
       index hands out.
-- [ ] **Structured metadata**, which is the only thing a benchmark against
-      Loki's own querier found the two disagreeing about. Loki attaches labels to
-      an *entry* rather than a stream, counts them in a series' identity, and
-      lets a label filter match them: against Loki's benchmark corpus,
-      `| logfmt | level="error"` returns 710 lines there and 204 here, because
-      `level` is metadata on entries whose lines are not logfmt at all. The
-      decoder already walks past those symbols by their length — resolving them
-      means reading the chunk's symbol table.
+- [x] **Structured metadata**: labels Loki attaches to an *entry* rather than a
+      stream. The chunk's symbol table is read once and every entry's references
+      resolve into the `labels` column as views into it, so a label costs sixteen
+      bytes however often it repeats. From there the engine needed nothing new —
+      `labels` is what a parser stage writes too — beyond two rules for a catalog
+      that fills it: a filter after a parser stage reads the list as well as the
+      line, and an ungrouped range aggregation keys on the whole set. That is
+      what made all five benchmark shapes agree with Loki exactly.
+- [ ] Reading a filter's label from the *line* when it is there and the list only
+      when it is not. Today a catalog with structured metadata gives up the line
+      fast path entirely, which costs about a fifth more CPU per line than Loki
+      on `| logfmt | level="error"` where ducktails is otherwise ahead of it.
+- [ ] `_extracted` suffixing, so a parsed label colliding with a stream label or
+      with metadata does not silently replace it. Loki keeps both.
 - [ ] Chunks beyond gzip, snappy and none: Loki can also write zstd, flate and
       four sizes of lz4, which name themselves in the error until someone
       configures one.

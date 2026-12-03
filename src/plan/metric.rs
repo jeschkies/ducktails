@@ -225,10 +225,16 @@ fn plan_range_samples(
     let builder = log_builder(catalog, &aggregation.query, shred.as_deref())?;
     let schema = Arc::new(builder.schema().as_ref().clone());
     let series: Vec<DfExpr> = match group_by {
-        // The catalog's own labels, not the pipeline's: a shredded column is a
-        // column like any other, and taking it as part of the series key would
-        // make `count_over_time({} | logfmt | level="error" [5m])` key on `level`
-        // only because the filter mentioned it.
+        // Every label the row carries, where the catalog carries some: Loki's
+        // structured metadata is part of a stream's identity, so an ungrouped
+        // `count_over_time` fans out per trace id exactly as it does there.
+        GroupBy::CatalogLabels if catalog.provides_labels() => {
+            vec![series_labels(&schema).alias(LABELS)]
+        }
+        // Otherwise the catalog's own labels, not the pipeline's: a shredded
+        // column is a column like any other, and taking it as part of the series
+        // key would make `count_over_time({} | logfmt | level="error" [5m])` key
+        // on `level` only because the filter mentioned it.
         GroupBy::CatalogLabels => label_columns(&catalog_schema),
         GroupBy::Grouping(grouping) => grouping_keys(grouping, &schema),
     };

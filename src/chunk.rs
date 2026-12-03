@@ -28,12 +28,14 @@ use datafusion::arrow::array::{
 use datafusion::arrow::buffer::Buffer;
 use datafusion::error::{DataFusionError, Result};
 
+use datafusion::arrow::array::{ListBuilder, StructBuilder};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
-use crate::table::{LINE, TIMESTAMP};
+use crate::table::{LABELS, LINE, TIMESTAMP, label_fields, labels_type};
 
-/// What a chunk carries, which is only ever these two: the stream's labels live
-/// in the index, not in the chunk, so a catalog adds them above this.
+/// What a chunk carries: when, what, and whatever labels were attached to the
+/// entry itself. The *stream's* labels live in the index rather than the chunk,
+/// so a catalog adds those above this.
 pub fn chunk_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new(
@@ -42,7 +44,63 @@ pub fn chunk_schema() -> SchemaRef {
             false,
         ),
         Field::new(LINE, DataType::Utf8View, false),
+        Field::new(LABELS, labels_type(), true),
     ]))
+}
+
+/// A chunk's symbol table: every structured-metadata name and value it uses,
+/// once, with each entry referring to them by position.
+///
+/// The strings stay in the decompressed buffer and are handed out as views into
+/// it, so a label costs sixteen bytes however often it repeats — which matters,
+/// because structured metadata is per *entry*, not per stream.
+struct Symbols {
+    block: Buffer,
+    /// Where each symbol is within `block`.
+    spans: Vec<(u32, u32)>,
+}
+
+impl Symbols {
+    /// None when the chunk predates structured metadata.
+    fn none() -> Self {
+        Self {
+            block: Buffer::from_vec(Vec::<u8>::new()),
+            spans: Vec::new(),
+        }
+    }
+
+    /// Reads the section the trailer points at.
+    ///
+    /// The count is written *uncompressed* so a reader can size the table before
+    /// decompressing — the labels themselves are compressed with the chunk's own
+    /// codec, each as a length and its bytes.
+    fn read(section: &[u8], encoding: u8) -> Result<Self> {
+        let mut cursor = Cursor::new(section);
+        let count = cursor.usize()?;
+        let compressed = &section[cursor.at..];
+
+        let decompressed = decompress(encoding, compressed)?;
+        let mut spans = Vec::with_capacity(count);
+        let mut symbols = Cursor::new(&decompressed);
+        for _ in 0..count {
+            let length = symbols.usize()?;
+            let at = symbols.at;
+            symbols.take(length)?;
+            spans.push((at as u32, length as u32));
+        }
+
+        Ok(Self {
+            block: Buffer::from_vec(decompressed),
+            spans,
+        })
+    }
+
+    fn span(&self, symbol: usize) -> Result<(u32, u32)> {
+        self.spans
+            .get(symbol)
+            .copied()
+            .ok_or_else(|| broken(format!("symbol {symbol} of {}", self.spans.len())))
+    }
 }
 
 /// `0x012EE56A`, the first four bytes of every chunk.
@@ -250,8 +308,27 @@ pub fn decode(object: &[u8]) -> Result<Chunk> {
     let blocks = block_index(chunk, format)?;
     let entries: usize = blocks.iter().map(|block| block.entries).sum();
 
+    // Format 4 put the symbol table in front of the blocks, and the trailer says
+    // where. Without it the per-entry references cannot be resolved, so a chunk
+    // that has one is read before any block is.
+    let symbols = match structured_metadata(chunk, format)? {
+        Some(section) => Symbols::read(section, encoding)?,
+        None => Symbols::none(),
+    };
+
     let mut timestamps = TimestampNanosecondBuilder::with_capacity(entries);
     let mut lines = StringViewBuilder::with_capacity(entries);
+    // Named for what it holds, since `labels` here is the *stream's*, from the
+    // object's header.
+    let mut metadata = ListBuilder::new(StructBuilder::from_fields(label_fields(), entries));
+    // The symbols are views into their own block, as the lines are into theirs.
+    for field in 0..2 {
+        metadata
+            .values()
+            .field_builder::<StringViewBuilder>(field)
+            .expect("label fields are Utf8View")
+            .append_block(symbols.block.clone());
+    }
 
     for block in &blocks {
         let compressed = chunk
@@ -268,8 +345,10 @@ pub fn decode(object: &[u8]) -> Result<Chunk> {
             block,
             format,
             block_id,
+            &symbols,
             &mut timestamps,
             &mut lines,
+            &mut metadata,
         )?;
     }
 
@@ -278,6 +357,7 @@ pub fn decode(object: &[u8]) -> Result<Chunk> {
         vec![
             Arc::new(timestamps.finish()) as ArrayRef,
             Arc::new(lines.finish()) as ArrayRef,
+            Arc::new(metadata.finish()) as ArrayRef,
         ],
     )
     .map_err(|e| broken(format!("building a batch: {e}")))?;
@@ -335,6 +415,34 @@ fn block_index(chunk: &[u8], format: u8) -> Result<Vec<Block>> {
         .collect()
 }
 
+/// The structured metadata section, which only format 4 has.
+///
+/// Its length and offset are the first two of the four trailing lengths, read
+/// backwards from the end as everything in the trailer is. The crc32 that
+/// follows the section is not counted in the length, and is not checked here.
+fn structured_metadata(chunk: &[u8], format: u8) -> Result<Option<&[u8]>> {
+    if format < 4 {
+        return Ok(None);
+    }
+
+    let start = chunk
+        .len()
+        .checked_sub(32)
+        .ok_or_else(|| broken("a chunk shorter than its own trailer"))?;
+    let mut cursor = Cursor::new(&chunk[start..]);
+    let length = be64(cursor.take(8)?)?;
+    let offset = be64(cursor.take(8)?)?;
+
+    if length == 0 {
+        return Ok(None);
+    }
+
+    chunk
+        .get(offset..offset + length)
+        .map(Some)
+        .ok_or_else(|| broken("a metadata section outside the chunk"))
+}
+
 fn be64(bytes: &[u8]) -> Result<usize> {
     let value = u64::from_be_bytes(
         bytes
@@ -346,13 +454,16 @@ fn be64(bytes: &[u8]) -> Result<usize> {
 
 /// One block's entries: a timestamp, a line, and in format 4 the structured
 /// metadata that goes with it.
+#[allow(clippy::too_many_arguments)]
 fn read_entries(
     block: &[u8],
     extent: &Block,
     format: u8,
     block_id: u32,
+    symbols: &Symbols,
     timestamps: &mut TimestampNanosecondBuilder,
     lines: &mut StringViewBuilder,
+    metadata: &mut ListBuilder<StructBuilder>,
 ) -> Result<()> {
     let mut cursor = Cursor::new(block);
 
@@ -376,13 +487,42 @@ fn read_entries(
             .try_append_view(block_id, at as u32, length as u32)
             .map_err(|e| broken(format!("viewing a line: {e}")))?;
 
+        // Structured metadata: labels on the *entry* rather than the stream,
+        // held as pairs of references into the chunk's symbol table. They go
+        // into `labels` beside whatever a parser stage will add, because that
+        // is what they are — labels that came from the data.
         if format >= 4 {
-            // The symbols are references into the chunk's own table, which
-            // nothing reads yet; the length is here so they can be skipped
-            // without resolving them.
-            let symbols = cursor.usize()?;
-            cursor.take(symbols)?;
+            // The section's length comes first, so a reader that does not want
+            // the symbols can step over them.
+            let section = cursor.usize()?;
+            let end = cursor.at + section;
+            let pairs = cursor.usize()?;
+
+            let entry = metadata.values();
+            for _ in 0..pairs {
+                let (name, value) = (
+                    symbols.span(cursor.usize()?)?,
+                    symbols.span(cursor.usize()?)?,
+                );
+                for (field, (at, length)) in [(0, name), (1, value)] {
+                    entry
+                        .field_builder::<StringViewBuilder>(field)
+                        .expect("label fields are Utf8View")
+                        // Block 0: the symbol table, registered once per chunk.
+                        .try_append_view(0, at, length)
+                        .map_err(|e| broken(format!("viewing a symbol: {e}")))?;
+                }
+                entry.append(true);
+            }
+
+            if cursor.at != end {
+                return Err(broken(format!(
+                    "an entry's symbols ran {} bytes past their section",
+                    cursor.at as i64 - end as i64
+                )));
+            }
         }
+        metadata.append(true);
     }
 
     Ok(())
@@ -488,5 +628,67 @@ mod header_tests {
             ],
             "promtail's labels, with Loki's own __name__ left out"
         );
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use datafusion::arrow::array::{Array, AsArray};
+
+    use super::*;
+
+    /// A chunk from Loki's benchmark corpus, whose generator attaches labels to
+    /// every *entry*: `level`, `detected_level`, a trace and span id, and the
+    /// `resource_*` set. The other fixture has none, which is why there are two.
+    const CHUNK: &[u8] = include_bytes!("../tests/fixtures/loki-chunk-metadata.bin");
+
+    #[test]
+    fn structured_metadata_lands_in_the_labels_column() {
+        let chunk = decode(CHUNK).expect("decodes");
+        let labels = chunk.entries.column(2).as_list::<i32>();
+
+        assert_eq!(labels.len(), chunk.entries.num_rows());
+        assert!(
+            (0..labels.len()).any(|row| !labels.value(row).is_empty()),
+            "a corpus whose entries all carry metadata produced none"
+        );
+
+        // The first row's pairs, as names and values rather than symbol numbers.
+        let first = labels.value(0);
+        let first = first.as_struct();
+        let names = first.column(0).as_string_view();
+        let values = first.column(1).as_string_view();
+        let pairs: Vec<(&str, &str)> = (0..first.len())
+            .map(|i| (names.value(i), values.value(i)))
+            .collect();
+
+        assert!(
+            pairs.iter().any(|(name, _)| *name == "level"),
+            "expected a level among {pairs:?}"
+        );
+        assert!(
+            pairs
+                .iter()
+                .all(|(name, value)| !name.is_empty() && !value.is_empty()),
+            "a symbol resolved to nothing: {pairs:?}"
+        );
+    }
+
+    /// The names and values are views into the symbol table, not copies of it:
+    /// structured metadata repeats per entry, so a chunk that copied every pair
+    /// would hold the same few strings thousands of times.
+    #[test]
+    fn symbols_are_viewed_not_copied() {
+        let chunk = decode(CHUNK).expect("decodes");
+        let labels = chunk.entries.column(2).as_list::<i32>();
+        let entries = labels.values().as_struct();
+
+        for field in 0..2 {
+            let column = entries.column(field).as_string_view();
+            assert!(
+                !column.data_buffers().is_empty(),
+                "field {field} has no blocks, so every symbol was copied"
+            );
+        }
     }
 }
