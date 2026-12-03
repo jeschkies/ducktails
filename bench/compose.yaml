@@ -16,6 +16,11 @@ name: ducktails-bench
 
 x-loki: &loki
   image: grafana/loki:3.5.8
+  # The shared half of the topology — gateway, schedulers, frontends — on cores
+  # of its own. A frontend decodes and re-encodes every response, which is real
+  # work, and unpinned it does that work on whichever core the engine under
+  # measurement is using. The two queriers override this.
+  cpuset: "${CPUSET_SHARED:-8-9}"
   volumes:
     - ./loki.yaml:/etc/loki/loki.yaml:ro
     - ./data/storage:/store:ro

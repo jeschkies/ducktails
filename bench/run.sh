@@ -66,7 +66,9 @@ MEASURED=(index-gateway scheduler-a frontend-a querier-a scheduler-b frontend-b 
 #
 # One pass is enough: the second reports "listed files count=0".
 compact() {
-  docker run --rm -d --name bench-compactor --network "${COMPOSE_PROJECT:-ducktails-bench}_default" \
+  # No network: a compactor over a filesystem store talks to nothing, and
+  # requiring the compose network would mean the stack had to be up first.
+  docker run --rm -d --name bench-compactor \
     -v "$PWD/loki.yaml:/etc/loki/loki.yaml:ro" \
     -v "$PWD/data/storage:/store" \
     --tmpfs /loki:mode=1777 \
@@ -79,7 +81,71 @@ compact() {
   find data/storage/index -type f | sed 's/^/  /'
 }
 
+# Who gets which cores.
+#
+# Pinning the two queriers is the point — neither engine should win by spawning
+# more threads than the other, and both runtimes size themselves from the
+# affinity mask, so `cpuset` sets DataFusion's `target_partitions` and Go's
+# `GOMAXPROCS` alike. But pinning only those two leaves the load generator and
+# the frontends free to run on the cores of the engine they are measuring, which
+# is a quick way to measure the wrong thing: a frontend decodes and re-encodes
+# every response, and k6's appetite grows with the request rate.
+#
+# So four disjoint sets, sized from the machine: half the cores to each querier,
+# one to the shared services, one to k6. Override any of them; the ranges are
+# checked against what exists, because Docker's own message for a core that is
+# not there does not say which container asked for it.
+plan_cpus() {
+  local total
+  total=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 0)
+  if [ "${total:-0}" -lt 4 ]; then
+    echo "this needs four cores to divide; found ${total:-none}" >&2
+    exit 1
+  fi
+
+  # Two reserved, the rest split evenly. An odd core goes to neither engine,
+  # since a querier with one more than the other is the asymmetry this exists to
+  # prevent.
+  local each=$(( (total - 2) / 2 ))
+  : "${CPUSET_A:=0-$((each - 1))}"
+  : "${CPUSET_B:=$each-$((2 * each - 1))}"
+  : "${CPUSET_SHARED:=$((2 * each))}"
+  : "${CPUSET_LOAD:=$((2 * each + 1))}"
+  export CPUSET_A CPUSET_B CPUSET_SHARED CPUSET_LOAD
+
+  local set highest
+  for set in "$CPUSET_A" "$CPUSET_B" "$CPUSET_SHARED" "$CPUSET_LOAD"; do
+    highest=${set##*-}
+    if [ "$highest" -ge "$total" ]; then
+      echo "cpuset $set asks for core $highest, and this machine has $total" >&2
+      exit 1
+    fi
+  done
+
+  echo "cores: querier-a=$CPUSET_A ducktails=$CPUSET_B" \
+       "shared=$CPUSET_SHARED k6=$CPUSET_LOAD (of $total)"
+}
+
+# Nothing below means anything without data, and the ways of having none are
+# quiet: `docker compose` creates an absent bind-mount directory rather than
+# complaining, and an uncompacted index makes both engines answer `success` with
+# zero rows. A run that measures an empty corpus still prints a plausible row,
+# which is worse than an error.
+require_corpus() {
+  if [ -z "$(find data/storage -type f -name '*.tsdb.gz' 2>/dev/null | head -1)" ]; then
+    echo "no corpus in $PWD/data/storage — run \`./run.sh generate\`" >&2
+    exit 1
+  fi
+  if [ -z "$(find data/storage/index -path "*/$TENANT/*" -name '*compactor*' 2>/dev/null | head -1)" ]; then
+    echo "the index is not compacted, so both engines will answer with no rows" >&2
+    echo "  run \`./run.sh compact\`" >&2
+    exit 1
+  fi
+}
+
 up() {
+  require_corpus
+  plan_cpus
   docker compose up -d --build "${MEASURED[@]}"
   echo "waiting for both read paths"
   for target in "$FRONTEND_A" "$FRONTEND_B"; do
@@ -207,6 +273,12 @@ diff() {
 }
 
 measure() {
+  require_corpus
+  plan_cpus
+  if [ ! -s lines.env ]; then
+    echo "no lines.env — run \`./run.sh calibrate\`, or the per-line figures are nan" >&2
+    exit 1
+  fi
   local shapes=("$@")
   [ ${#shapes[@]} -gt 0 ] || shapes=("${SHAPES[@]}")
 
@@ -245,7 +317,10 @@ measure() {
         b) inside="http://frontend-b:3100" ;;
       esac
 
+      # On its own cores: a load generator that shares them with the engine is
+      # measuring itself as much as the engine.
       docker run --rm -i --network ducktails-bench_default \
+        --cpuset-cpus "$CPUSET_LOAD" \
         -v "$PWD/k6:/scripts:ro" \
         -e TARGET="$inside" \
         -e SHAPE="$shape" \
@@ -273,6 +348,14 @@ try:
     rate = metrics.get("http_reqs", {}).get("values", {}).get("rate", 0.0)
     p95 = metrics.get("http_req_duration", {}).get("values", {}).get("p(95)", 0.0)
     lines = metrics.get("lines_scanned", {}).get("values", {}).get("rate", 0.0)
+    # k6 counts a non-2xx as a failure; a run with any is not a measurement, and
+    # the row would otherwise look like a very fast engine.
+    failed = metrics.get("http_req_failed", {}).get("values", {}).get("rate", 0.0)
+    if failed:
+        print(f"{shape:<16} {engine:<10} {failed:>9.0%} of requests failed — not a measurement")
+        raise SystemExit(0)
+except SystemExit:
+    raise
 except Exception:
     rate, p95, lines = 0.0, 0.0, 0.0
 cpu = (int(after) - int(before)) / 1e9

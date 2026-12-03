@@ -38,11 +38,23 @@ Knobs worth knowing:
 
 | variable | default | |
 |---|---|---|
-| `CPUSET_A`, `CPUSET_B` | `0-3`, `4-7` | disjoint cores per querier, so neither wins by out-threading the other |
+| `CPUSET_A`, `CPUSET_B` | half the cores each | disjoint cores per querier, so neither wins by out-threading the other |
+| `CPUSET_SHARED` | one core | gateway, schedulers, frontends — a frontend re-encodes every response, which is work |
+| `CPUSET_LOAD` | one core | k6, which must not share cores with the engine it is measuring |
 | `SIZE` | 2GiB | corpus size in bytes |
 | `PEAK_RATE` | 32 | requests a second at the top of the ramp |
 | `START`, `END` | the corpus' 24 hours | the window queries cover |
 | `DIFF_START`, `DIFF_END` | a 10 minute slice | narrow enough that neither side truncates, so `diff` compares whole answers |
+
+`up` and `measure` print the core plan and refuse impossible ones — four
+disjoint sets sized from `nproc`, so a sixteen-core box gives each querier
+seven. Both runtimes take their parallelism from the affinity mask, so this sets
+DataFusion's `target_partitions` and Go's `GOMAXPROCS` alike.
+
+They also refuse to run without a corpus, without a compacted index, and
+without `lines.env`, and `measure` prints "not a measurement" rather than a row
+when k6 reports any failed request. Each of those produced a plausible-looking
+table once: an empty bind mount reads as 7ms queries over no data.
 
 If `measure` reports `0.0 req/s`, the k6 container could not reach the frontend:
 check `docker compose ps` and that the project network is
