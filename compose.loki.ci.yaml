@@ -1,0 +1,23 @@
+# CI's override for `compose.loki.yaml`.
+#
+# The stack's querier normally reads Loki's own storage, which a fresh stack
+# cannot answer from: the index gateway sees only *uploaded* index files and Loki
+# rotates its TSDB head every 15 minutes, hardcoded. A run that waited for that
+# would be a run nobody watches.
+#
+# So in CI the querier reads the generated file instead. What is under test here
+# is the scheduler protocol — that a query reaches ducktails over gRPC and the
+# answer reaches the frontend — and that is the same either way. Reading Loki's
+# chunks is covered by `chunk.rs`'s tests, against a chunk Loki wrote.
+#
+#   docker compose -f compose.loki.yaml -f compose.loki.ci.yaml up -d
+
+services:
+  ducktails:
+    command:
+      - querier
+      - /logs/*.log
+      - --scheduler-address
+      - loki-backend:9095
+    volumes:
+      - logs:/logs:ro

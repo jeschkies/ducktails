@@ -109,7 +109,7 @@ jobs:
         run: |
           docker stop ducktails
           docker tag ducktails:ci ducktails:local
-          docker compose -f compose.loki.yaml up -d --no-build \
+          docker compose -f compose.loki.yaml -f compose.loki.ci.yaml up -d --no-build \
             loki-frontend loki-write ducktails
 
       # Poll rather than sleep: until ducktails has registered with the
