@@ -135,7 +135,7 @@ shape            engine         req/s     Mlines/s     p95 ms      cpu s  cpu s/
   |---|---|---|
   | `{env="prod"}` | identical, 2817 | 2059 streams vs 94 |
   | `{env="prod"} \|= "error"` | identical, 689 | 491 vs 79 |
-  | `{env="prod"} \| logfmt \| level="error"` | **differ: 710 vs 204** | 539 vs 28 |
+  | `{env="prod"} \| logfmt \| level="error"` | **differ: 710 vs 204** | 539 vs 204 |
   | `sum by (env) (count_over_time(…[5m]))` | identical | identical |
   | `sum by (env) (count_over_time(… \| logfmt [5m]))` | identical | identical |
 
@@ -150,6 +150,12 @@ shape            engine         req/s     Mlines/s     p95 ms      cpu s  cpu s/
 
   On raw data — selectors, line filters, and any aggregate with an explicit
   `by (…)` — the two agree exactly, values included.
+
+  The grouping on the `| logfmt` row was once 28 streams against Loki's 539,
+  which looked like more structured metadata and was not: we were extracting the
+  parsed labels and then not rendering them, so every line landed in its
+  catalog-labelled stream. One line per stream is what Loki does with per-line
+  fields like `msg` and `caller`, and it is what `streams_result` reports now.
 - `run.sh calibrate` reports **zero lines for `count_over_time`**, because Loki's
   `totalLinesProcessed` is not populated the same way for metric queries. Until
   that is sorted, the per-line figures for metric shapes are not meaningful —

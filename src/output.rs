@@ -65,18 +65,22 @@ fn timestamps(batch: &RecordBatch) -> Result<&dyn Array> {
         .ok_or_else(|| DataFusionError::Internal("a result has no timestamp column".into()))
 }
 
-/// One row's labels, as a JSON object.
+/// One row's labels, as a JSON object: the `labels` list and the label columns
+/// together, which is the whole of a row's identity.
 ///
-/// `set` says whether to read the `labels` column as part of the identity. A
-/// metric result does when it was grouped by a label *set* — which is what
-/// `without (…)` produces, since the labels that remain depend on the data. A
-/// log result carries the pipeline's own labels there and renders only its
-/// columns, which is a gap: Loki puts the post-pipeline labels in `stream`.
-fn labels_of(batch: &RecordBatch, columns: &[usize], row: usize, set: bool) -> Result<Value> {
+/// Both halves, because both are labels. A metric result needs the list when it
+/// was grouped by a label *set* — what `without (…)` produces, since which
+/// labels remain depends on the data — and a log result needs it because Loki
+/// puts the post-pipeline labels in `stream`: ask for `| logfmt` and the parsed
+/// fields come back as the stream's labels, not just the catalog's.
+///
+/// The columns come second, so a stream label outranks an extracted one of the
+/// same name, as it does in `label_set`.
+fn labels_of(batch: &RecordBatch, columns: &[usize], row: usize) -> Result<Value> {
     let options = FormatOptions::default();
     let mut labels = serde_json::Map::new();
 
-    if set && let Some(entries) = batch.column_by_name(LABELS) {
+    if let Some(entries) = batch.column_by_name(LABELS) {
         let entries = entries.as_list::<i32>();
         if !entries.is_null(row) {
             let entries = entries.value(row);
@@ -143,7 +147,7 @@ fn vector_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
 
         for row in 0..batch.num_rows() {
             samples.push(json!({
-                "metric": labels_of(batch, &columns, row, true)?,
+                "metric": labels_of(batch, &columns, row)?,
                 "value": [seconds(instants.value(row)), values.value(row).to_string()],
             }));
         }
@@ -171,7 +175,7 @@ fn matrix_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
         let values = ArrayFormatter::try_new(values.as_ref(), &options)?;
 
         for row in 0..batch.num_rows() {
-            let labels = labels_of(batch, &columns, row, true)?;
+            let labels = labels_of(batch, &columns, row)?;
             let sample = json!([seconds(instants.value(row)), values.value(row).to_string()]);
 
             match series.iter_mut().find(|(metric, _)| *metric == labels) {
@@ -213,7 +217,7 @@ fn streams_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
             .as_string_view();
 
         for row in 0..batch.num_rows() {
-            let labels = labels_of(batch, &columns, row, false)?;
+            let labels = labels_of(batch, &columns, row)?;
             let entry = json!([instants.value(row).to_string(), lines.value(row)]);
 
             match streams.iter_mut().find(|(stream, _)| *stream == labels) {
