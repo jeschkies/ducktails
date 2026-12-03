@@ -80,14 +80,16 @@ Every knob in `loki.yaml` exists to remove a difference between the paths:
 measurement, and the box is a Docker Desktop VM with a CPU cap:
 
 ```
-shape            engine          req/s     Mlines/s     p95 ms      cpu s  cpu s/Mline    peak MB
-line_filter      a (loki)          5.7         0.45      313.8     204.99       460.07      481.6
-line_filter      b (ducktails)     5.7         0.45      145.5      85.47       191.49      428.7
+shape            engine          req/s     Mlines/s     p95 ms      cpu s  cpu s/Mline
+line_filter      a (loki)          5.7         0.45      313.8     204.99       460.07
+line_filter      b (ducktails)     5.7         0.45      145.5      85.47       191.49
 ```
 
 Both engines were held to the same arrival rate, so `req/s` says nothing here;
 what the run does show is latency and CPU at that rate. Read it as "the harness
-produces paired numbers", not as a finding.
+produces paired numbers", not as a finding. The memory column from that run is
+left out on purpose: it was `memory_stats.usage`, which is mostly page cache —
+see above.
 
 ## The numbers
 
@@ -105,20 +107,34 @@ shape            engine         req/s     Mlines/s     p95 ms      cpu s  cpu s/
   Vortex spike in this repo once reported 5.9x that was really 1.45x per core
   plus four threads, and Loki's querier parallelises per chunk where ducktails
   parallelises per DataFusion partition.
-- **`peak MB`** is the container's peak memory, from the Docker API's cumulative
-  counters rather than a `docker stats` snapshot.
+- **`anon MB`** is the high water mark of *anonymous* memory — heap and stacks —
+  sampled each second while the run is in flight. Not `memory_stats.usage`, which
+  is the obvious field and the wrong one: on cgroup v2 it counts the page cache
+  charged to the cgroup, so two engines reading the same corpus report almost the
+  same memory because most of it is the same cached chunks. A container that
+  writes 200MB and does nothing else reports `usage` 216MB against `stats.anon`
+  0.05MB. There is no peak to read either — `max_usage` is cgroup v1 only — hence
+  the sampling.
 
 ## Known asymmetries, to report rather than hide
 
-- ducktails fetches and decodes **every chunk a query touches while planning** —
-  no streaming — so its memory grows with the window where Loki's querier
-  streams. That is a real limitation, not a measurement artefact.
+- ducktails reads chunks **as the rows are pulled**, one per partition at a
+  time. It did not at first — it fetched every chunk a query touched while
+  planning — and this harness is what showed the cost: 374MB resident at idle
+  against 18MB after the fix.
 - ducktails reads **gzip and uncompressed chunks only**; the generator writes
   gzip, so this corpus is fine.
 - ducktails has **no caching of any kind**, which is why the caches are off on
   both sides rather than on.
 - Only `/loki/api/v1/query_range` is compared: it is the route both paths
   implement and the one querytee knows how to diff.
+- **Series identity differs on metric shapes.** An ungrouped
+  `count_over_time({env="prod"}[5m])` is 94 series here and 9,945 in Loki, and
+  both are right by their own lights: Loki counts structured metadata as part of
+  a series, and the generator attaches `trace_id` and `span_id` per entry, so it
+  fans out per trace. ducktails does not implement structured metadata, so it
+  reports one series per stream — which is the 94 that Loki's own `/series`
+  endpoint returns. Group explicitly (`sum by (env)`) to compare like with like.
 - `run.sh calibrate` reports **zero lines for `count_over_time`**, because Loki's
   `totalLinesProcessed` is not populated the same way for metric queries. Until
   that is sorted, the per-line figures for metric shapes are not meaningful —

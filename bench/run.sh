@@ -146,28 +146,52 @@ compare() {
   echo "anything under 'fail' is a difference to explain before trusting a timing."
 }
 
-# Cumulative CPU and peak memory for a container, from the Docker API rather
-# than `docker stats`: the API's counters are cumulative, which is what "CPU for
-# this run" needs, and it works for a distroless image with no shell in it.
-usage() {  # usage <container>
-  docker container stats --no-stream --format '{{.Name}}' >/dev/null 2>&1 || true
+# Cumulative CPU and *anonymous* memory for a container, from the Docker API
+# rather than `docker stats`: the API's CPU counter is cumulative, which is what
+# "CPU for this run" needs, and it works for a distroless image with no shell in
+# it.
+#
+# `memory_stats.usage` is the wrong number and it is the obvious one: on cgroup
+# v2 it is anonymous memory *plus the page cache charged to the cgroup*. Two
+# engines reading the same corpus then report almost the same memory, because
+# most of it is the same cached chunks. A container that writes 200MB and does
+# nothing else reports `usage` 216MB, `stats.anon` 0.05MB.
+#
+# `max_usage` is absent on cgroup v2 and `stats.peak` is not surfaced here, so
+# there is no peak to read: `measure` samples instead.
+usage() {  # usage <container> -> "<cpu nanoseconds> <anonymous bytes>"
   curl -s --unix-socket /var/run/docker.sock \
     "http://localhost/containers/$1/stats?stream=false" \
   | python3 -c '
 import json, sys
 s = json.load(sys.stdin)
 cpu = s["cpu_stats"]["cpu_usage"]["total_usage"]          # nanoseconds, cumulative
-mem = s["memory_stats"]
-peak = mem.get("max_usage") or mem.get("stats", {}).get("peak") or mem.get("usage", 0)
-print(f"{cpu} {peak}")'
+stats = s["memory_stats"].get("stats", {})
+# Anonymous memory: heap and stacks, which is the engine. Falls back to `usage`
+# only on cgroup v1, where `rss` is the equivalent.
+anon = stats.get("anon", stats.get("rss", s["memory_stats"].get("usage", 0)))
+print(f"{cpu} {anon}")'
+}
+
+# Samples anonymous memory while a run is in flight and writes the high water
+# mark, since neither the API nor cgroup v2 hands us a peak.
+sample_memory() {  # sample_memory <container> <outfile>
+  local peak=0 now
+  while :; do
+    now=$(usage "$1" | cut -d' ' -f2)
+    [ -n "$now" ] && [ "$now" -gt "$peak" ] 2>/dev/null && peak=$now
+    echo "$peak" > "$2"
+    sleep 1
+  done
 }
 
 measure() {
   local shapes=("$@")
   [ ${#shapes[@]} -gt 0 ] || shapes=("${SHAPES[@]}")
 
-  printf "\n%-16s %-10s %10s %12s %10s %10s %12s %10s\n" \
-    shape engine "req/s" "Mlines/s" "p95 ms" "cpu s" "cpu s/Mline" "peak MB"
+  printf "\n%-16s %-10s %10s %12s %10s %10s %12s %24s\n" \
+    shape engine "req/s" "Mlines/s" "p95 ms" "cpu s" "cpu s/Mline" \
+    "anon MB idle→peak→after"
 
   for shape in "${shapes[@]}"; do
     for engine in a b; do
@@ -183,7 +207,14 @@ measure() {
       docker run --rm --privileged --pid=host alpine:3.21 \
         sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' >/dev/null 2>&1 || true
 
-      read -r cpu_before mem_before <<<"$(usage "$container")"
+      # Three readings, because one hides the interesting part: what the engine
+      # idles at, what the work costs it, and what it gives back afterwards.
+      read -r cpu_before anon_before <<<"$(usage "$container")"
+
+      local peak_file="/tmp/peak-$shape-$engine"
+      echo 0 > "$peak_file"
+      sample_memory "$container" "$peak_file" &
+      local sampler=$!
 
       # Inside the compose network the frontends are reachable by service name,
       # so the load generator adds no host round trip.
@@ -204,12 +235,15 @@ measure() {
         grafana/k6:0.58.0 run --quiet /scripts/query.js \
         > "/tmp/k6-$shape-$engine.json" 2>/dev/null || true
 
-      read -r cpu_after mem_after <<<"$(usage "$container")"
+      kill "$sampler" 2>/dev/null || true
+      read -r cpu_after anon_after <<<"$(usage "$container")"
+      local peak
+      peak=$(cat "$peak_file")
 
-      python3 - "$shape" "$engine" "$cpu_before" "$cpu_after" "$mem_after" \
-        "/tmp/k6-$shape-$engine.json" <<'PY'
+      python3 - "$shape" "$engine" "$cpu_before" "$cpu_after" "$anon_before" \
+        "$peak" "$anon_after" "/tmp/k6-$shape-$engine.json" <<'PY'
 import json, sys
-shape, engine, before, after, peak, path = sys.argv[1:]
+shape, engine, before, after, anon_before, peak, anon_after, path = sys.argv[1:]
 try:
     summary = json.load(open(path))
     metrics = summary.get("metrics", {})
@@ -225,7 +259,8 @@ million_lines = lines / 1e6 if lines else 0.0
 per_million = cpu / million_lines if million_lines else float("nan")
 print(
     f"{shape:<16} {engine:<10} {rate:>10.1f} {lines/1e6:>12.2f} {p95:>10.1f}"
-    f" {cpu:>10.2f} {per_million:>12.2f} {int(peak)/1e6:>10.1f}"
+    f" {cpu:>10.2f} {per_million:>12.2f}"
+    f" {int(anon_before)/1e6:>8.0f} →{int(peak)/1e6:>6.0f} →{int(anon_after)/1e6:>6.0f}"
 )
 PY
     done

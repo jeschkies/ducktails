@@ -15,20 +15,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
-use datafusion::arrow::array::{ArrayRef, RecordBatch, StringViewBuilder, new_null_array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::ScalarValue;
 use datafusion::datasource::TableType;
-use datafusion::error::{DataFusionError, Result};
+use datafusion::error::Result;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_datasource::memory::MemorySourceConfig;
 
-use crate::chunk::decode;
+use crate::chunk_exec::ChunkScan;
 use crate::chunk_store::ChunkStore;
 use crate::index_gateway::IndexGateway;
-use crate::table::{TIMESTAMP, labels_type, log_schema};
+use crate::table::{TIMESTAMP, log_schema};
 
 /// How far back to ask the index what labels exist, when nothing has said.
 ///
@@ -47,8 +45,8 @@ pub struct LokiTable {
     labels_since: chrono::TimeDelta,
     schema: SchemaRef,
     /// The label columns, in schema order, so a chunk's own labels can be
-    /// matched onto them.
-    labels: Vec<String>,
+    /// matched onto them. Shared, because every partition of a scan needs them.
+    labels: Arc<Vec<String>>,
 }
 
 impl LokiTable {
@@ -97,7 +95,7 @@ impl LokiTable {
             chunks,
             labels_since,
             schema: Arc::new(Schema::new(fields)),
-            labels,
+            labels: Arc::new(labels),
         })
     }
 
@@ -186,7 +184,7 @@ impl TableProvider for LokiTable {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         _limit: Option<usize>,
@@ -197,62 +195,16 @@ impl TableProvider for LokiTable {
             .chunk_refs(&self.selector(filters), from, through)
             .await?;
 
-        // One batch per chunk, which is also one partition: a chunk is the unit
-        // the index hands out and the unit the store fetches.
-        let mut partitions = Vec::with_capacity(refs.len());
-        for chunk in &refs {
-            let object = self.chunks.get(chunk).await?;
-            let chunk = decode(&object)?;
-            partitions.push(vec![self.batch(chunk)?]);
-        }
-
-        // A window with no chunks in it still has to be a plan: zero partitions
-        // is not "no rows", it is a source an aggregate above cannot read, and
-        // DataFusion rejects the plan rather than the data.
-        if partitions.is_empty() {
-            partitions.push(Vec::new());
-        }
-
-        Ok(MemorySourceConfig::try_new_exec(
-            &partitions,
+        // The refs are the plan; the chunks are read as the rows are pulled.
+        // Fetching them here would mean every chunk in the window resident
+        // before a single row moved.
+        Ok(Arc::new(ChunkScan::new(
+            self.chunks.clone(),
+            refs,
+            Arc::clone(&self.labels),
             self.schema(),
-            projection.cloned(),
-        )?)
-    }
-}
-
-impl LokiTable {
-    /// A chunk's entries in the table's own shape: its two columns, an empty
-    /// `labels` list, and this chunk's label values repeated down each label
-    /// column.
-    fn batch(&self, chunk: crate::chunk::Chunk) -> Result<RecordBatch> {
-        let rows = chunk.entries.num_rows();
-        let mut columns: Vec<ArrayRef> = vec![
-            Arc::clone(chunk.entries.column(0)),
-            Arc::clone(chunk.entries.column(1)),
-            // Nothing has extracted labels yet, as for a text file before a
-            // parser stage.
-            new_null_array(&labels_type(), rows),
-        ];
-
-        for label in &self.labels {
-            let value = chunk
-                .labels
-                .iter()
-                .find(|(name, _)| name == label)
-                .map(|(_, value)| value.as_str());
-
-            // One value for the whole chunk: every line in it belongs to the
-            // same stream.
-            let mut builder = StringViewBuilder::with_capacity(rows);
-            match value {
-                Some(value) => (0..rows).for_each(|_| builder.append_value(value)),
-                None => (0..rows).for_each(|_| builder.append_null()),
-            }
-            columns.push(Arc::new(builder.finish()) as ArrayRef);
-        }
-
-        RecordBatch::try_new(self.schema(), columns)
-            .map_err(|e| DataFusionError::Execution(format!("building a batch from a chunk: {e}")))
+            projection,
+            state.config().target_partitions(),
+        )?))
     }
 }

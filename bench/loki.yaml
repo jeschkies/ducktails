@@ -71,6 +71,10 @@ limits_config:
   max_query_length: 0
   max_query_lookback: 0
   max_entries_limit_per_query: 1000000
+  # The corpus has thousands of streams, and an ungrouped `count_over_time`
+  # returns one series each. Loki stops at 500 by default, which would make a
+  # shape the comparison needs unanswerable on one side.
+  max_query_series: 100000
   reject_old_samples: false
   volume_enabled: true
 
