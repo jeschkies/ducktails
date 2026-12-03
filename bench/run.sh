@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# ducktails against Loki's querier, over the same corpus.
+#
+#   bench/run.sh generate [SIZE]   write the corpus (needs a Loki checkout)
+#   bench/run.sh compact           make the corpus readable by a deployment
+#   bench/run.sh up                start both read paths
+#   bench/run.sh compare           phase 1: do the two agree?
+#   bench/run.sh calibrate         how many lines each shape reads
+#   bench/run.sh measure [SHAPE]   phase 2: throughput, CPU and memory
+#   bench/run.sh down
+#
+# Phase 1 goes through querytee, which fans each query to both paths and
+# compares the answers. Phase 2 does not: querytee waits for every backend, so
+# under load the two engines share queueing and neither saturates alone. Each
+# engine is measured on its own, one after the other.
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+LOKI_REPO="${LOKI_REPO:-$HOME/src/loki}"
+SIZE="${SIZE:-2147483648}"        # 2 GiB, which fits in RAM: this is the CPU comparison
+# `fake`, not a name of our choosing: with `auth_enabled: false` dskit injects
+# that tenant whatever the X-Scope-OrgID header says, so a corpus written under
+# any other name is invisible to both engines — they ask for `fake` and find
+# nothing.
+TENANT="${TENANT:-fake}"
+FRONTEND_A="${FRONTEND_A:-http://localhost:3101}"
+FRONTEND_B="${FRONTEND_B:-http://localhost:3102}"
+QUERYTEE="${QUERYTEE:-http://localhost:8080}"
+
+SHAPES=(selector line_filter logfmt_filter count_over_time sum_by)
+
+# The corpus is a fixed window: `pkg/logql/bench` writes 24 hours from
+# 2024-01-01, ten times denser at 10:00 and 15:00. Querying `now` would compare
+# two engines returning nothing.
+START="${START:-1704067200}"   # 2024-01-01T00:00:00Z
+END="${END:-1704153600}"       # 2024-01-02T00:00:00Z
+SELECTOR="${SELECTOR:-{env=\"prod\"\}}" 
+
+generate() {
+  [ -d "$LOKI_REPO" ] || { echo "no Loki checkout at $LOKI_REPO; set LOKI_REPO" >&2; exit 1; }
+  echo "generating ${1:-$SIZE} bytes into $PWD/data (tenant $TENANT)"
+  # Loki's own generator writes real chunks *and* a real TSDB index straight into
+  # a filesystem store. Nothing is ingested, so there is no flush to wait for and
+  # no 15 minute head rotation before the index gateway can see it.
+  ( cd "$LOKI_REPO" && go run ./pkg/logql/bench/cmd/generate \
+      -size "${1:-$SIZE}" -dir "$OLDPWD/data" -tenant "$TENANT" )
+  du -sh data/storage
+}
+
+# The measured services only. `querytee` is started by `compare`, because it is
+# published for amd64 alone and a failed pull would otherwise take the whole
+# stack down with it.
+MEASURED=(index-gateway scheduler-a frontend-a querier-a scheduler-b frontend-b ducktails)
+
+# The generator writes its index in the *multitenant* layout — one file per
+# table, holding every tenant's series — which is what an ingester produces and
+# what a compactor then splits into `<table>/<tenant>/`. A read path looks in the
+# per-tenant place, so a freshly generated corpus is invisible to Loki's querier
+# and to ducktails alike until a compactor has run over it once.
+#
+# One pass is enough: the second reports "listed files count=0".
+compact() {
+  docker run --rm -d --name bench-compactor --network "${COMPOSE_PROJECT:-ducktails-bench}_default" \
+    -v "$PWD/loki.yaml:/etc/loki/loki.yaml:ro" \
+    -v "$PWD/data/storage:/store" \
+    --tmpfs /loki:mode=1777 \
+    grafana/loki:3.5.8 \
+    -config.file=/etc/loki/loki.yaml -target=compactor -compactor.compaction-interval=10s >/dev/null
+  echo "compacting (the index moves to index_<table>/$TENANT/…)"
+  timeout 180 bash -c "until find data/storage/index -path '*/$TENANT/*' -name '*compactor*' | grep -q .; do sleep 5; done" \
+    || { echo "  nothing compacted; see: docker logs bench-compactor" >&2; }
+  docker rm -f bench-compactor >/dev/null 2>&1 || true
+  find data/storage/index -type f | sed 's/^/  /'
+}
+
+up() {
+  docker compose up -d --build "${MEASURED[@]}"
+  echo "waiting for both read paths"
+  for target in "$FRONTEND_A" "$FRONTEND_B"; do
+    timeout 120 bash -c "until curl -sf $target/ready >/dev/null; do sleep 2; done"
+  done
+  echo "ready: A=$FRONTEND_A (loki) B=$FRONTEND_B (ducktails)"
+}
+
+down() { docker compose down -v; }
+
+# The same shapes the load script runs, so the comparison and the measurement
+# ask the same questions.
+query_for() {
+  case "$1" in
+    selector)        echo "$SELECTOR" ;;
+    line_filter)     echo "$SELECTOR |= \"error\"" ;;
+    logfmt_filter)   echo "$SELECTOR | logfmt | level=\"error\"" ;;
+    count_over_time) echo "count_over_time($SELECTOR[5m])" ;;
+    sum_by)          echo "sum by (env) (count_over_time($SELECTOR | logfmt [5m]))" ;;
+    *) echo "unknown shape $1" >&2; exit 1 ;;
+  esac
+}
+
+ask() {   # ask <base-url> <shape>
+  curl -sf -G "$1/loki/api/v1/query_range" \
+    --data-urlencode "query=$(query_for "$2")" \
+    --data-urlencode "start=$START" --data-urlencode "end=$END" \
+    --data-urlencode "limit=${LIMIT:-1000}" --data-urlencode "step=60"
+}
+
+# How many lines a shape reads, from Loki's own statistics — both engines read
+# the same chunks for the same query, so the volume is a property of the data.
+# ducktails reports zeros until it collects statistics of its own, so this comes
+# from path A and is given to both runs.
+calibrate() {
+  : > lines.env
+  for shape in "${SHAPES[@]}"; do
+    local lines
+    lines=$(ask "$FRONTEND_A" "$shape" \
+      | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["data"]["stats"]["summary"]["totalLinesProcessed"]))' \
+      2>/dev/null || echo 0)
+    echo "$shape=$lines" >> lines.env
+    printf "  %-16s %12s lines\n" "$shape" "$lines"
+  done
+  echo "written to bench/lines.env"
+}
+
+lines_for() { grep "^$1=" lines.env 2>/dev/null | cut -d= -f2 || echo 0; }
+
+compare() {
+  echo "== phase 1: do the two paths agree?"
+  if ! docker compose up -d querytee 2>&1 | tail -1; then
+    echo "  querytee did not start — it is published for amd64 only." >&2
+    echo "  Run the comparison on the benchmark box." >&2
+    exit 1
+  fi
+  timeout 60 bash -c "until curl -sf $QUERYTEE/ready >/dev/null 2>&1 || curl -sf ${QUERYTEE%:*}:9900/metrics >/dev/null 2>&1; do sleep 2; done" || true
+  for shape in "${SHAPES[@]}"; do
+    ask "$QUERYTEE" "$shape" > /dev/null || { echo "  $shape: FAILED"; continue; }
+    printf "  %-16s asked\n" "$shape"
+  done
+  echo
+  echo "querytee's verdict:"
+  curl -sf "${QUERYTEE%:*}:9900/metrics" \
+    | grep -E "^cortex_querytee_responses_compared_total" \
+    | sed 's/^/  /'
+  echo
+  echo "a 'success' count equal to the number of queries means the answers match;"
+  echo "anything under 'fail' is a difference to explain before trusting a timing."
+}
+
+# Cumulative CPU and peak memory for a container, from the Docker API rather
+# than `docker stats`: the API's counters are cumulative, which is what "CPU for
+# this run" needs, and it works for a distroless image with no shell in it.
+usage() {  # usage <container>
+  docker container stats --no-stream --format '{{.Name}}' >/dev/null 2>&1 || true
+  curl -s --unix-socket /var/run/docker.sock \
+    "http://localhost/containers/$1/stats?stream=false" \
+  | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+cpu = s["cpu_stats"]["cpu_usage"]["total_usage"]          # nanoseconds, cumulative
+mem = s["memory_stats"]
+peak = mem.get("max_usage") or mem.get("stats", {}).get("peak") or mem.get("usage", 0)
+print(f"{cpu} {peak}")'
+}
+
+measure() {
+  local shapes=("$@")
+  [ ${#shapes[@]} -gt 0 ] || shapes=("${SHAPES[@]}")
+
+  printf "\n%-16s %-10s %10s %12s %10s %10s %12s %10s\n" \
+    shape engine "req/s" "Mlines/s" "p95 ms" "cpu s" "cpu s/Mline" "peak MB"
+
+  for shape in "${shapes[@]}"; do
+    for engine in a b; do
+      local target container
+      case "$engine" in
+        a) target="$FRONTEND_A"; container="ducktails-bench-querier-a-1" ;;
+        b) target="$FRONTEND_B"; container="ducktails-bench-ducktails-1" ;;
+      esac
+
+      # Page cache dropped between passes, so neither engine inherits the
+      # other's warm store. Needs a privileged container; on a kernel that
+      # refuses, the numbers are warm-cache for both, which is still paired.
+      docker run --rm --privileged --pid=host alpine:3.21 \
+        sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' >/dev/null 2>&1 || true
+
+      read -r cpu_before mem_before <<<"$(usage "$container")"
+
+      # Inside the compose network the frontends are reachable by service name,
+      # so the load generator adds no host round trip.
+      local inside
+      case "$engine" in
+        a) inside="http://frontend-a:3100" ;;
+        b) inside="http://frontend-b:3100" ;;
+      esac
+
+      docker run --rm -i --network ducktails-bench_default \
+        -v "$PWD/k6:/scripts:ro" \
+        -e TARGET="$inside" \
+        -e SHAPE="$shape" \
+        -e SELECTOR="$SELECTOR" \
+        -e START="$START" -e END="$END" \
+        -e LINES_PER_QUERY="$(lines_for "$shape")" \
+        -e PEAK_RATE="${PEAK_RATE:-32}" \
+        grafana/k6:0.58.0 run --quiet /scripts/query.js \
+        > "/tmp/k6-$shape-$engine.json" 2>/dev/null || true
+
+      read -r cpu_after mem_after <<<"$(usage "$container")"
+
+      python3 - "$shape" "$engine" "$cpu_before" "$cpu_after" "$mem_after" \
+        "/tmp/k6-$shape-$engine.json" <<'PY'
+import json, sys
+shape, engine, before, after, peak, path = sys.argv[1:]
+try:
+    summary = json.load(open(path))
+    metrics = summary.get("metrics", {})
+    # `handleSummary` nests the numbers under `values`, unlike the old
+    # `--summary-export`.
+    rate = metrics.get("http_reqs", {}).get("values", {}).get("rate", 0.0)
+    p95 = metrics.get("http_req_duration", {}).get("values", {}).get("p(95)", 0.0)
+    lines = metrics.get("lines_scanned", {}).get("values", {}).get("rate", 0.0)
+except Exception:
+    rate, p95, lines = 0.0, 0.0, 0.0
+cpu = (int(after) - int(before)) / 1e9
+million_lines = lines / 1e6 if lines else 0.0
+per_million = cpu / million_lines if million_lines else float("nan")
+print(
+    f"{shape:<16} {engine:<10} {rate:>10.1f} {lines/1e6:>12.2f} {p95:>10.1f}"
+    f" {cpu:>10.2f} {per_million:>12.2f} {int(peak)/1e6:>10.1f}"
+)
+PY
+    done
+  done
+}
+
+case "${1:-}" in
+  generate) shift; generate "$@" ;;
+  compact)  compact ;;
+  up)       up ;;
+  down)     down ;;
+  compare)  compare ;;
+  calibrate) calibrate ;;
+  measure)  shift; measure "$@" ;;
+  *) sed -n '2,12p' "$0" ;;
+esac

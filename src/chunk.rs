@@ -50,9 +50,10 @@ const MAGIC: u32 = 0x012E_E56A;
 
 /// Loki's compression codecs, by the byte the header carries.
 ///
-/// Only the ones a chunk here actually arrives in: gzip is Loki's default and
-/// `none` costs nothing to support. The rest name themselves in the error rather
-/// than pretending.
+/// Gzip is what an ingester writes by default and snappy is what Loki's own
+/// benchmark corpus is written with; `none` costs nothing. The rest name
+/// themselves in the error rather than pretending — which is how the snappy case
+/// was found, by a corpus that used it.
 fn decompress(encoding: u8, block: &[u8]) -> Result<Vec<u8>> {
     use std::io::Read as _;
 
@@ -65,12 +66,20 @@ fn decompress(encoding: u8, block: &[u8]) -> Result<Vec<u8>> {
                 .map_err(|e| broken(format!("inflating a block: {e}")))?;
             Ok(out)
         }
+        // Framed snappy, as Go's `snappy.NewReader` writes — the same format the
+        // object's own header is in.
+        4 => {
+            let mut out = Vec::new();
+            snap::read::FrameDecoder::new(block)
+                .read_to_end(&mut out)
+                .map_err(|e| broken(format!("un-snappying a block: {e}")))?;
+            Ok(out)
+        }
         other => Err(DataFusionError::NotImplemented(format!(
-            "chunk encoding {}: ducktails reads none and gzip",
+            "chunk encoding {}: ducktails reads none, gzip and snappy",
             match other {
                 2 => "dumb",
                 3 => "lz4-64k",
-                4 => "snappy",
                 5 => "lz4-256k",
                 6 => "lz4-1M",
                 7 => "lz4-4M",
