@@ -78,7 +78,9 @@ fn timestamps(batch: &RecordBatch) -> Result<&dyn Array> {
 /// same name, as it does in `label_set`.
 fn labels_of(batch: &RecordBatch, columns: &[usize], row: usize) -> Result<Value> {
     let options = FormatOptions::default();
-    let mut labels = serde_json::Map::new();
+    // Sorted by name, as Loki answers, and so that the order says nothing about
+    // where a label came from — the list keeps parse order, the columns do not.
+    let mut labels = std::collections::BTreeMap::<String, Value>::new();
 
     if let Some(entries) = batch.column_by_name(LABELS) {
         let entries = entries.as_list::<i32>();
@@ -104,7 +106,7 @@ fn labels_of(batch: &RecordBatch, columns: &[usize], row: usize) -> Result<Value
         labels.insert(batch.schema().field(column).name().clone(), text.into());
     }
 
-    Ok(Value::Object(labels))
+    Ok(Value::Object(labels.into_iter().collect()))
 }
 
 /// The Prometheus/Loki response body for a result set.
@@ -156,6 +158,39 @@ fn vector_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
     Ok(samples)
 }
 
+/// Rows grouped back into the series or stream they belong to, in the order each
+/// was first seen.
+///
+/// Keyed by the labels' own rendering, which is canonical because `labels_of`
+/// sorts. A scan over the groups found so far would be quadratic, and a query
+/// can span tens of thousands of series.
+struct Grouped<T> {
+    index: std::collections::HashMap<String, usize>,
+    groups: Vec<(Value, Vec<T>)>,
+}
+
+impl<T> Grouped<T> {
+    fn new() -> Self {
+        Self {
+            index: std::collections::HashMap::new(),
+            groups: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, labels: Value, item: T) {
+        let next = self.groups.len();
+        match self.index.entry(labels.to_string()) {
+            std::collections::hash_map::Entry::Occupied(found) => {
+                self.groups[*found.get()].1.push(item);
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(next);
+                self.groups.push((labels, vec![item]));
+            }
+        }
+    }
+}
+
 /// A range query answers with a series of samples per series, so the rows are
 /// grouped back into the series they belong to — the same shape as `streams`,
 /// with `[seconds, "value"]` pairs instead of lines.
@@ -164,7 +199,7 @@ fn vector_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
 /// nothing is invented to fill it.
 fn matrix_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
     let options = FormatOptions::default();
-    let mut series: Vec<(Value, Vec<Value>)> = Vec::new();
+    let mut series = Grouped::new();
 
     for batch in batches {
         let columns = label_columns(&batch.schema());
@@ -178,14 +213,12 @@ fn matrix_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
             let labels = labels_of(batch, &columns, row)?;
             let sample = json!([seconds(instants.value(row)), values.value(row).to_string()]);
 
-            match series.iter_mut().find(|(metric, _)| *metric == labels) {
-                Some((_, samples)) => samples.push(sample),
-                None => series.push((labels, vec![sample])),
-            }
+            series.push(labels, sample);
         }
     }
 
     Ok(series
+        .groups
         .into_iter()
         .map(|(metric, values)| json!({ "metric": metric, "values": values }))
         .collect())
@@ -203,10 +236,9 @@ fn seconds(nanos: i64) -> Value {
 /// A log query is one row per line, so lines are grouped back into the stream
 /// they came from. Loki's entries are `[<nanoseconds as a string>, <line>]`.
 ///
-/// Streams keep the order they first appear in, and a linear scan finds them:
-/// a query spans a handful of streams, not thousands.
+/// Streams keep the order they first appear in.
 fn streams_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
-    let mut streams: Vec<(Value, Vec<Value>)> = Vec::new();
+    let mut streams = Grouped::new();
 
     for batch in batches {
         let columns = label_columns(&batch.schema());
@@ -220,14 +252,12 @@ fn streams_result(batches: &[RecordBatch]) -> Result<Vec<Value>> {
             let labels = labels_of(batch, &columns, row)?;
             let entry = json!([instants.value(row).to_string(), lines.value(row)]);
 
-            match streams.iter_mut().find(|(stream, _)| *stream == labels) {
-                Some((_, entries)) => entries.push(entry),
-                None => streams.push((labels, vec![entry])),
-            }
+            streams.push(labels, entry);
         }
     }
 
     Ok(streams
+        .groups
         .into_iter()
         .map(|(stream, values)| json!({ "stream": stream, "values": values }))
         .collect())

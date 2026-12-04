@@ -10,8 +10,11 @@
 use std::fmt;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch, StringViewBuilder};
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::array::{
+    ArrayRef, DictionaryArray, Int32Array, RecordBatch, RecordBatchOptions, StringArray,
+};
+use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::datatypes::{Int32Type, SchemaRef};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
@@ -38,8 +41,6 @@ pub struct ChunkScan {
     /// The label columns, in schema order, so a chunk's own labels land in the
     /// right ones.
     labels: Arc<Vec<String>>,
-    /// The table's full schema, which a chunk's batch is built in.
-    table_schema: SchemaRef,
     /// What this plan emits: the projection applied, if there was one.
     projected_schema: SchemaRef,
     projection: Option<Arc<Vec<usize>>>,
@@ -79,15 +80,18 @@ impl ChunkScan {
             store,
             partitions,
             labels,
-            table_schema,
             projected_schema,
             projection: projection.map(|projection| Arc::new(projection.clone())),
             properties,
         })
     }
 
-    /// A chunk's entries in the table's shape: its two columns, an empty
-    /// `labels` list, and this chunk's label values down each label column.
+    /// A chunk's entries in the projected shape: the columns the chunk has, and
+    /// a column per *requested* stream label.
+    ///
+    /// A stream label is one value for the whole chunk, so it is a dictionary of
+    /// one entry with every key zero — a fill, not a row-by-row build — and a
+    /// label nobody asked for is never built at all.
     fn batch(
         chunk: Chunk,
         labels: &[String],
@@ -95,40 +99,56 @@ impl ChunkScan {
         projection: Option<&Vec<usize>>,
     ) -> Result<RecordBatch> {
         let rows = chunk.entries.num_rows();
-        let mut columns: Vec<ArrayRef> = vec![
-            Arc::clone(chunk.entries.column(0)),
-            Arc::clone(chunk.entries.column(1)),
-            // The structured metadata the chunk carried, which is where a label
-            // filter and a grouping key find it — and which a parser stage
-            // appends to rather than replaces.
-            Arc::clone(chunk.entries.column(2)),
-        ];
+        // Label columns follow the chunk's own, in the table's schema order.
+        let own = chunk.entries.num_columns();
+        let wanted: Vec<usize> = match projection {
+            Some(projection) => projection.clone(),
+            None => (0..own + labels.len()).collect(),
+        };
 
-        for label in labels {
-            let value = chunk
-                .labels
-                .iter()
-                .find(|(name, _)| name == label)
-                .map(|(_, value)| value.as_str());
+        let columns = wanted
+            .into_iter()
+            .map(|index| match index.checked_sub(own) {
+                None => Ok(Arc::clone(chunk.entries.column(index))),
+                Some(label) => {
+                    let name = labels.get(label).ok_or_else(|| {
+                        DataFusionError::Internal(format!("no label column {index}"))
+                    })?;
+                    let value = chunk
+                        .labels
+                        .iter()
+                        .find(|(candidate, _)| candidate == name)
+                        .map(|(_, value)| value.as_str());
+                    Ok(constant(value, rows))
+                }
+            })
+            .collect::<Result<Vec<ArrayRef>>>()?;
 
-            // One value for the whole chunk: every line in it is one stream's.
-            let mut builder = StringViewBuilder::with_capacity(rows);
-            match value {
-                Some(value) => (0..rows).for_each(|_| builder.append_value(value)),
-                None => (0..rows).for_each(|_| builder.append_null()),
-            }
-            columns.push(Arc::new(builder.finish()) as ArrayRef);
-        }
-
-        let batch = RecordBatch::try_new(Arc::clone(schema), columns).map_err(|e| {
-            DataFusionError::Execution(format!("building a batch from a chunk: {e}"))
-        })?;
-
-        match projection {
-            Some(projection) => Ok(batch.project(projection)?),
-            None => Ok(batch),
-        }
+        // The row count is explicit because a projection of no columns — a
+        // `count(*)` — still has rows.
+        RecordBatch::try_new_with_options(
+            Arc::clone(schema),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )
+        .map_err(|e| DataFusionError::Execution(format!("building a batch from a chunk: {e}")))
     }
+}
+
+/// `value` down `rows` rows, as a dictionary of one entry. Absent is a column of
+/// nulls, which needs a values array of something, so it gets one empty string.
+fn constant(value: Option<&str>, rows: usize) -> ArrayRef {
+    let (keys, values) = match value {
+        Some(value) => (
+            Int32Array::from_value(0, rows),
+            StringArray::from(vec![value]),
+        ),
+        None => (
+            Int32Array::new(vec![0; rows].into(), Some(NullBuffer::new_null(rows))),
+            StringArray::from(vec![""]),
+        ),
+    };
+    Arc::new(DictionaryArray::<Int32Type>::new(keys, Arc::new(values)))
 }
 
 impl DisplayAs for ChunkScan {
@@ -191,13 +211,13 @@ impl ExecutionPlan for ChunkScan {
 
         let store = self.store.clone();
         let labels = Arc::clone(&self.labels);
-        let table_schema = Arc::clone(&self.table_schema);
+        let projected_schema = Arc::clone(&self.projected_schema);
         let projection = self.projection.clone();
 
         let stream = futures::stream::unfold(chunks.into_iter(), move |mut chunks| {
             let store = store.clone();
             let labels = Arc::clone(&labels);
-            let table_schema = Arc::clone(&table_schema);
+            let projected_schema = Arc::clone(&projected_schema);
             let projection = projection.clone();
 
             async move {
@@ -205,7 +225,7 @@ impl ExecutionPlan for ChunkScan {
                 let batch = async {
                     let object = store.get(&chunk).await?;
                     let decoded = decode(&object)?;
-                    Self::batch(decoded, &labels, &table_schema, projection.as_deref())
+                    Self::batch(decoded, &labels, &projected_schema, projection.as_deref())
                 }
                 .await;
                 Some((batch, chunks))

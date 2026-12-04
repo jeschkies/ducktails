@@ -7,9 +7,11 @@
 //! hands on everything around it — see `plan` for which shape it picks.
 
 mod compare;
+mod keep_first;
 mod labels;
 mod logfmt;
 
 pub use compare::{Compare, Kind, label_compare};
-pub use labels::{label_set, label_value, labels_fingerprint, labels_without};
+pub use keep_first::keep_first;
+pub use labels::{label_value, labels_without, series_hash};
 pub use logfmt::{logfmt_field, logfmt_parse};

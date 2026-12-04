@@ -8,6 +8,7 @@ pub mod chunk;
 pub mod chunk_exec;
 pub mod chunk_store;
 pub mod error;
+pub mod export;
 pub mod index_gateway;
 pub mod loki_table;
 pub mod output;

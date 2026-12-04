@@ -8,6 +8,22 @@ k6 / curl ─▶ querytee ─┬─▶ frontend-a ─ scheduler-a ─ loki queri
                                                                        one store
 ```
 
+That is the first comparison (path A against path B): the same chunks, read by
+two queriers. The second drops Loki's machinery from the ducktails side and
+changes its format:
+
+```
+k6 / curl ─▶ frontend-a ─ scheduler-a ─ loki querier ─ index gateway ─ chunks   (A)
+k6 / curl ─▶ ducktails serve ─────────────────────────────── one Parquet file   (C)
+```
+
+Path C has no frontend, no scheduler and no index: the Parquet file is the whole
+read path, and ducktails answers the HTTP API itself. It is built from the same
+corpus by `./run.sh export`, so the two hold the same 6,219,310 lines. It is *not*
+like for like, deliberately. Path A pays for a frontend that decodes and
+re-encodes every response, on a core of its own, and path C has no equivalent;
+and it is a different storage format, which is the thing being asked about.
+
 ## Running it
 
 You need Docker with compose v2, a Go toolchain, a Loki checkout, about 6GB of
@@ -22,7 +38,8 @@ export LOKI_REPO=~/src/loki
 cd bench
 ./run.sh generate     # ~5 min: 2GiB of chunks and a TSDB index
 ./run.sh compact      # ~1 min, and required — see below
-./run.sh up           # builds the ducktails image, starts eight containers
+./run.sh export       # seconds: the same lines as one Parquet file (needs `cargo build --release`)
+./run.sh up           # builds the ducktails image, starts Loki's path and ducktails on Parquet
 ./run.sh diff         # correctness first: every shape should say IDENTICAL
 ./run.sh calibrate    # how many lines each shape reads, for the rate figures
 ./run.sh measure      # ~25 min: five shapes, two engines, ramped
@@ -42,6 +59,11 @@ Knobs worth knowing:
 | `CPUSET_SHARED` | one core | gateway, schedulers, frontends — a frontend re-encodes every response, which is work |
 | `CPUSET_LOAD` | one core | k6, which must not share cores with the engine it is measuring |
 | `SIZE` | 2GiB | corpus size in bytes |
+| `ENGINES` | `a c` | which paths `measure` runs: `a` Loki, `b` ducktails over chunks, `c` ducktails over Parquet |
+| `WITH_CHUNKS` | unset | also start path B (its own scheduler and frontend) |
+| `SORT_BY` | `timestamp` | the Parquet sort order, which is the layout: it decides which row groups a filter can skip |
+| `METADATA` | every key found | structured metadata keys to write as columns |
+| `ROW_GROUP_ROWS` | 131072 | rows per row group, the unit statistics pruning skips |
 | `PEAK_RATE` | 32 | requests a second at the top of the ramp |
 | `START`, `END` | the corpus' 24 hours | the window queries cover |
 | `DIFF_START`, `DIFF_END` | a 10 minute slice | narrow enough that neither side truncates, so `diff` compares whole answers |

@@ -3,7 +3,8 @@
 #
 #   bench/run.sh generate [SIZE]   write the corpus (needs a Loki checkout)
 #   bench/run.sh compact           make the corpus readable by a deployment
-#   bench/run.sh up                start both read paths
+#   bench/run.sh export            write the corpus as Parquet (needs the index)
+#   bench/run.sh up                start the read paths
 #   bench/run.sh compare           phase 1: do the two agree? (needs querytee)
 #   bench/run.sh diff [SHAPE]      the same question without querytee
 #   bench/run.sh calibrate         how many lines each shape reads
@@ -27,6 +28,8 @@ SIZE="${SIZE:-2147483648}"        # 2 GiB, which fits in RAM: this is the CPU co
 TENANT="${TENANT:-fake}"
 FRONTEND_A="${FRONTEND_A:-http://localhost:3101}"
 FRONTEND_B="${FRONTEND_B:-http://localhost:3102}"
+# Path C has no frontend: ducktails answers the HTTP API itself.
+PARQUET_C="${PARQUET_C:-http://localhost:3103}"
 QUERYTEE="${QUERYTEE:-http://localhost:8080}"
 
 SHAPES=(selector line_filter logfmt_filter count_over_time sum_by)
@@ -56,7 +59,14 @@ generate() {
 # The measured services only. `querytee` is started by `compare`, because it is
 # published for amd64 alone and a failed pull would otherwise take the whole
 # stack down with it.
-MEASURED=(index-gateway scheduler-a frontend-a querier-a scheduler-b frontend-b ducktails)
+#
+# Path A (Loki), and path C (ducktails over Parquet, alone). Path B, ducktails
+# over Loki's chunks behind its own frontend, is the earlier comparison and only
+# starts with WITH_CHUNKS=1.
+MEASURED=(index-gateway scheduler-a frontend-a querier-a ducktails-parquet)
+if [ -n "${WITH_CHUNKS:-}" ]; then
+  MEASURED+=(scheduler-b frontend-b ducktails)
+fi
 
 # The generator writes its index in the *multitenant* layout — one file per
 # table, holding every tenant's series — which is what an ingester produces and
@@ -68,7 +78,7 @@ MEASURED=(index-gateway scheduler-a frontend-a querier-a scheduler-b frontend-b 
 compact() {
   # No network: a compactor over a filesystem store talks to nothing, and
   # requiring the compose network would mean the stack had to be up first.
-  docker run --rm -d --name bench-compactor \
+  docker run --rm -d --name bench-compactor --user 0 --security-opt label=disable \
     -v "$PWD/loki.yaml:/etc/loki/loki.yaml:ro" \
     -v "$PWD/data/storage:/store" \
     --tmpfs /loki:mode=1777 \
@@ -79,6 +89,41 @@ compact() {
     || { echo "  nothing compacted; see: docker logs bench-compactor" >&2; }
   docker rm -f bench-compactor >/dev/null 2>&1 || true
   find data/storage/index -type f | sed 's/^/  /'
+}
+
+# The corpus as one Parquet file, for path C.
+#
+# Read through the index and the chunks exactly as path B does, so the two
+# formats hold the same lines: the point is to change the format and nothing
+# else. Stream labels become columns, and so does each structured metadata key,
+# because a chunk stores those per entry and the Parquet catalog treats every
+# column but `timestamp` and `line` as a label.
+#
+# The sort order is the layout. `timestamp` alone lets a time window skip row
+# groups; putting a label first (`SORT_BY=env,timestamp`) lets a selector skip
+# them too, at the price of the window no longer being contiguous.
+export_parquet() {
+  local binary="${DUCKTAILS:-../target/release/ducktails}"
+  if [ ! -x "$binary" ]; then
+    echo "no ducktails binary at $binary; run \`cargo build --release\` or set DUCKTAILS" >&2
+    exit 1
+  fi
+  require_corpus
+  plan_cpus
+  docker compose up -d index-gateway
+  timeout 60 bash -c 'until (echo > /dev/tcp/127.0.0.1/9195) 2>/dev/null; do sleep 1; done'
+
+  local out="data/${PARQUET_DIR:-parquet}/logs.parquet"
+  mkdir -p "$(dirname "$out")"
+  rm -f "$out"
+  "$binary" export \
+    "loki://127.0.0.1:9195?chunks=file://$PWD/data/storage&tenant=$TENANT&labels_since=1095d" \
+    "$out" \
+    --from "${EXPORT_FROM:-2024-01-01T00:00:00Z}" --to "${EXPORT_TO:-2024-01-02T00:00:00Z}" \
+    ${METADATA:+--metadata "$METADATA"} \
+    --sort-by "${SORT_BY:-timestamp}" \
+    --row-group-rows "${ROW_GROUP_ROWS:-131072}"
+  du -sh "data/${PARQUET_DIR:-parquet}"
 }
 
 # Who gets which cores.
@@ -143,15 +188,27 @@ require_corpus() {
   fi
 }
 
+# Path C reads a directory of Parquet files and nothing else, so an empty one
+# answers `success` with no rows, like every other way of having no data.
+require_parquet() {
+  if [ -z "$(find "data/${PARQUET_DIR:-parquet}" -name '*.parquet' 2>/dev/null | head -1)" ]; then
+    echo "no Parquet in $PWD/data/parquet — run \`./run.sh export\`" >&2
+    exit 1
+  fi
+}
+
 up() {
   require_corpus
+  require_parquet
   plan_cpus
   docker compose up -d --build "${MEASURED[@]}"
-  echo "waiting for both read paths"
-  for target in "$FRONTEND_A" "$FRONTEND_B"; do
+  echo "waiting for the read paths"
+  local targets=("$FRONTEND_A" "$PARQUET_C")
+  [ -n "${WITH_CHUNKS:-}" ] && targets+=("$FRONTEND_B")
+  for target in "${targets[@]}"; do
     timeout 120 bash -c "until curl -sf $target/ready >/dev/null; do sleep 2; done"
   done
-  echo "ready: A=$FRONTEND_A (loki) B=$FRONTEND_B (ducktails)"
+  echo "ready: A=$FRONTEND_A (loki) C=$PARQUET_C (ducktails on parquet)"
 }
 
 down() { docker compose down -v; }
@@ -172,7 +229,7 @@ query_for() {
 ask() {   # ask <base-url> <shape>
   curl -sf -G "$1/loki/api/v1/query_range" \
     --data-urlencode "query=$(query_for "$2")" \
-    --data-urlencode "start=$START" --data-urlencode "end=$END" \
+    --data-urlencode "start=${START}000000000" --data-urlencode "end=${END}000000000" \
     --data-urlencode "limit=${LIMIT:-1000}" --data-urlencode "step=60"
 }
 
@@ -231,7 +288,7 @@ compare() {
 # `max_usage` is absent on cgroup v2 and `stats.peak` is not surfaced here, so
 # there is no peak to read: `measure` samples instead.
 usage() {  # usage <container> -> "<cpu nanoseconds> <anonymous bytes>"
-  curl -s --unix-socket /var/run/docker.sock \
+  curl -s --unix-socket "${DOCKER_SOCK:-/var/run/docker.sock}" \
     "http://localhost/containers/$1/stats?stream=false" \
   | python3 -c '
 import json, sys
@@ -241,7 +298,17 @@ stats = s["memory_stats"].get("stats", {})
 # Anonymous memory: heap and stacks, which is the engine. Falls back to `usage`
 # only on cgroup v1, where `rss` is the equivalent.
 anon = stats.get("anon", stats.get("rss", s["memory_stats"].get("usage", 0)))
-print(f"{cpu} {anon}")'
+# The podman API omits stats, so usage (page cache included) would be reported.
+# Read the cgroup of the container directly when it is visible.
+import glob, subprocess
+cid = subprocess.run(["docker", "inspect", "-f", "{{.Id}}", sys.argv[1]],
+                     capture_output=True, text=True).stdout.strip()
+if cid and "anon" not in stats:
+    for f in glob.glob(f"/sys/fs/cgroup/**/*{cid}*/memory.stat", recursive=True):
+        for line in open(f):
+            if line.startswith("anon "):
+                anon = int(line.split()[1])
+print(f"{cpu} {anon}")' "$1"
 }
 
 # Samples anonymous memory while a run is in flight and writes the high water
@@ -267,6 +334,8 @@ diff() {
 
   for shape in "${shapes[@]}"; do
     echo "== $shape: $(query_for "$shape")"
+    # The second path is C unless chunks are being compared, which is B.
+    B_PORT="${B_PORT:-${WITH_CHUNKS:+3102}}" B_PORT="${B_PORT:-3103}" \
     python3 compare.py "$(query_for "$shape")" "$DIFF_START" "$DIFF_END" \
       "${LIMIT:-5000}" "${STEP:-60}"
   done
@@ -287,11 +356,14 @@ measure() {
     "anon MB idle→peak→after"
 
   for shape in "${shapes[@]}"; do
-    for engine in a b; do
-      local target container
+    # a = Loki's querier behind its frontend; b = ducktails over chunks behind
+    # one; c = ducktails over Parquet, with nothing in front of it.
+    for engine in ${ENGINES:-a c}; do
+      local container
       case "$engine" in
-        a) target="$FRONTEND_A"; container="ducktails-bench-querier-a-1" ;;
-        b) target="$FRONTEND_B"; container="ducktails-bench-ducktails-1" ;;
+        a) container="ducktails-bench-querier-a-1" ;;
+        b) container="ducktails-bench-ducktails-1" ;;
+        c) container="ducktails-bench-ducktails-parquet-1" ;;
       esac
 
       # Page cache dropped between passes, so neither engine inherits the
@@ -315,11 +387,13 @@ measure() {
       case "$engine" in
         a) inside="http://frontend-a:3100" ;;
         b) inside="http://frontend-b:3100" ;;
+        c) inside="http://ducktails-parquet:3100" ;;
       esac
 
       # On its own cores: a load generator that shares them with the engine is
       # measuring itself as much as the engine.
       docker run --rm -i --network ducktails-bench_default \
+        --security-opt label=disable \
         --cpuset-cpus "$CPUSET_LOAD" \
         -v "$PWD/k6:/scripts:ro" \
         -e TARGET="$inside" \
@@ -328,8 +402,9 @@ measure() {
         -e START="$START" -e END="$END" \
         -e LINES_PER_QUERY="$(lines_for "$shape")" \
         -e PEAK_RATE="${PEAK_RATE:-32}" \
+        -e WARMUP="${WARMUP:-}" -e RAMP="${RAMP:-}" -e HOLD="${HOLD:-}" \
         grafana/k6:0.58.0 run --quiet /scripts/query.js \
-        > "/tmp/k6-$shape-$engine.json" 2>/dev/null || true
+        > "/tmp/k6-$shape-$engine.json" 2> "/tmp/k6-$shape-$engine.err" || true
 
       kill "$sampler" 2>/dev/null || true
       read -r cpu_after anon_after <<<"$(usage "$container")"
@@ -374,6 +449,7 @@ PY
 case "${1:-}" in
   generate) shift; generate "$@" ;;
   compact)  compact ;;
+  export)   export_parquet ;;
   up)       up ;;
   down)     down ;;
   compare)  compare ;;

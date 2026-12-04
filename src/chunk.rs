@@ -79,7 +79,7 @@ impl Symbols {
         let count = cursor.usize()?;
         let compressed = &section[cursor.at..];
 
-        let decompressed = decompress(encoding, compressed)?;
+        let decompressed = decompress(encoding, compressed, 0)?;
         let mut spans = Vec::with_capacity(count);
         let mut symbols = Cursor::new(&decompressed);
         for _ in 0..count {
@@ -112,13 +112,17 @@ const MAGIC: u32 = 0x012E_E56A;
 /// benchmark corpus is written with; `none` costs nothing. The rest name
 /// themselves in the error rather than pretending — which is how the snappy case
 /// was found, by a corpus that used it.
-fn decompress(encoding: u8, block: &[u8]) -> Result<Vec<u8>> {
+///
+/// `size` is how much the block will hold, when the index says: reading into a
+/// buffer that starts empty doubles it again and again, copying what it holds
+/// each time.
+fn decompress(encoding: u8, block: &[u8], size: usize) -> Result<Vec<u8>> {
     use std::io::Read as _;
 
     match encoding {
         0 => Ok(block.to_vec()),
         1 => {
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(size);
             flate2::read::GzDecoder::new(block)
                 .read_to_end(&mut out)
                 .map_err(|e| broken(format!("inflating a block: {e}")))?;
@@ -127,7 +131,7 @@ fn decompress(encoding: u8, block: &[u8]) -> Result<Vec<u8>> {
         // Framed snappy, as Go's `snappy.NewReader` writes — the same format the
         // object's own header is in.
         4 => {
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(size);
             snap::read::FrameDecoder::new(block)
                 .read_to_end(&mut out)
                 .map_err(|e| broken(format!("un-snappying a block: {e}")))?;
@@ -155,6 +159,8 @@ struct Block {
     entries: usize,
     offset: usize,
     length: usize,
+    /// What the block decompresses to; 0 where the format does not say.
+    uncompressed: usize,
 }
 
 /// A cursor that reads the encodings Loki writes: big-endian fixed widths and
@@ -334,7 +340,7 @@ pub fn decode(object: &[u8]) -> Result<Chunk> {
         let compressed = chunk
             .get(block.offset..block.offset + block.length)
             .ok_or_else(|| broken("a block that reaches past the chunk"))?;
-        let decompressed = decompress(encoding, compressed)?;
+        let decompressed = decompress(encoding, compressed, block.uncompressed)?;
 
         // The lines point into the decompressed block rather than being copied
         // out of it, as `logfmt_parse` points into the file's own bytes.
@@ -402,14 +408,16 @@ fn block_index(chunk: &[u8], format: u8) -> Result<Vec<Block>> {
             let _mint = index.varint()?;
             let _maxt = index.varint()?;
             let offset = index.usize()?;
-            if format >= 3 {
-                let _uncompressed = index.usize()?;
-            }
+            let uncompressed = match format >= 3 {
+                true => index.usize()?,
+                false => 0,
+            };
             let length = index.usize()?;
             Ok(Block {
                 entries,
                 offset,
                 length,
+                uncompressed,
             })
         })
         .collect()
@@ -481,11 +489,12 @@ fn read_entries(
 
         let length = cursor.usize()?;
         let at = cursor.at;
-        let line = cursor.take(length)?;
-        std::str::from_utf8(line).map_err(|e| broken(format!("a line that is not UTF-8: {e}")))?;
+        cursor.take(length)?;
+        // `try_append_view` checks the bytes are UTF-8 itself, so checking them
+        // here as well would read every line twice.
         lines
             .try_append_view(block_id, at as u32, length as u32)
-            .map_err(|e| broken(format!("viewing a line: {e}")))?;
+            .map_err(|e| broken(format!("a line that is not UTF-8, or outside its block: {e}")))?;
 
         // Structured metadata: labels on the *entry* rather than the stream,
         // held as pairs of references into the chunk's symbol table. They go
@@ -498,20 +507,35 @@ fn read_entries(
             let end = cursor.at + section;
             let pairs = cursor.usize()?;
 
+            // The two field builders are found once per entry, not once per
+            // pair: a downcast through `dyn Any` is not free, and an entry has
+            // a dozen pairs.
             let entry = metadata.values();
+            let [names, values] = entry.field_builders_mut() else {
+                return Err(broken("structured metadata is not a name and a value"));
+            };
+            let names = names
+                .as_any_mut()
+                .downcast_mut::<StringViewBuilder>()
+                .expect("label fields are Utf8View");
+            let values = values
+                .as_any_mut()
+                .downcast_mut::<StringViewBuilder>()
+                .expect("label fields are Utf8View");
             for _ in 0..pairs {
                 let (name, value) = (
                     symbols.span(cursor.usize()?)?,
                     symbols.span(cursor.usize()?)?,
                 );
-                for (field, (at, length)) in [(0, name), (1, value)] {
-                    entry
-                        .field_builder::<StringViewBuilder>(field)
-                        .expect("label fields are Utf8View")
-                        // Block 0: the symbol table, registered once per chunk.
-                        .try_append_view(0, at, length)
-                        .map_err(|e| broken(format!("viewing a symbol: {e}")))?;
-                }
+                // Block 0: the symbol table, registered once per chunk.
+                names
+                    .try_append_view(0, name.0, name.1)
+                    .map_err(|e| broken(format!("viewing a symbol: {e}")))?;
+                values
+                    .try_append_view(0, value.0, value.1)
+                    .map_err(|e| broken(format!("viewing a symbol: {e}")))?;
+            }
+            for _ in 0..pairs {
                 entry.append(true);
             }
 

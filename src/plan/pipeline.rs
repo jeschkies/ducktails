@@ -7,16 +7,19 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::datatypes::DataType;
 use datafusion::common::DFSchema;
 use datafusion::error::Result;
+use datafusion::scalar::ScalarValue;
+use datafusion::functions::core::expr_fn::{get_field, named_struct};
 use datafusion::functions_nested::expr_fn::array_concat;
-use datafusion::logical_expr::{Expr as DfExpr, LogicalPlanBuilder, cast, col, lit};
+use datafusion::logical_expr::{Expr as DfExpr, LogicalPlanBuilder, col, lit};
 
 use crate::catalog::Catalog;
 use crate::parser::{Grouping, LogQuery, Stage};
-use crate::table::{LABELS, LINE, TIMESTAMP, is_label};
-use crate::udf::{label_set, label_value, logfmt_field, logfmt_parse};
+use crate::table::{LABELS, LINE, TIMESTAMP, is_label, labels_type};
+use crate::udf::{
+    keep_first, label_value, labels_without, logfmt_field, logfmt_parse, series_hash,
+};
 
 use super::filter::{label_predicate, line_predicate, selector_predicate};
 
@@ -179,21 +182,138 @@ fn kept_columns(catalog_schema: &DFSchema) -> Vec<DfExpr> {
         .collect()
 }
 
-/// A row's series identity: every label it carries, in canonical form.
+/// Where a series' hash lives while it is the grouping key.
+pub(super) const SERIES_KEY: &str = "series_key";
+
+/// Where the labels travel while it is.
+const SERIES_CARRY: &str = "series_carry";
+
+/// A series identified by a hash of its labels, rather than by naming them.
 ///
-/// One expression covering both places a label can live, so everything above it
-/// — grouping, output — sees a single label set rather than a column here and a
-/// list entry there.
-pub(super) fn series_labels(schema: &DFSchema) -> DfExpr {
-    let mut args = vec![col(LABELS)];
-    for label in label_columns(schema) {
-        let name = label.schema_name().to_string();
-        // Cast, so a catalog whose label column is `Utf8` — a Parquet table, say
-        // — needs no special case inside the UDF.
-        args.push(lit(name));
-        args.push(cast(label, DataType::Utf8View));
+/// Grouping on a label *set* — everything a row carries, or everything but a few
+/// — would need that set built for every row, sorted, and hashed whole by the
+/// aggregate. This is the other way round: the key is a 128-bit hash straight
+/// off the columns and the list, and the labels ride along in one struct that
+/// holds the arrays as they are. `keep_first` keeps one row's struct for
+/// each group, and `unpack` turns it back into columns once per series.
+///
+/// The struct, not a column per label, because an aggregate over a dictionary
+/// column has no fast path in DataFusion; `keep_first` takes the struct whole.
+pub(super) struct Series {
+    /// The stream labels carried, which is every label column but the excluded.
+    columns: Vec<String>,
+    exclude: Vec<String>,
+    /// Whether the `labels` list is part of the identity. A catalog that fills it
+    /// per entry (Loki's structured metadata) says it is; a catalog whose labels
+    /// are all columns has nothing in it a series should be keyed on.
+    list: bool,
+    hash: DfExpr,
+    carry: DfExpr,
+}
+
+impl Series {
+    /// Every label `schema` carries, less `exclude` — which is what `without (…)`
+    /// groups by, and with nothing excluded a series' whole identity.
+    pub(super) fn new(schema: &DFSchema, exclude: &[String]) -> Self {
+        Self::build(schema, exclude, true)
     }
-    label_set().call(args)
+
+    /// The catalog's label columns alone: the series key of a catalog whose
+    /// labels are columns, where the `labels` list holds only what a parser
+    /// stage wrote and is no part of a stream's identity.
+    pub(super) fn of_columns(schema: &DFSchema) -> Self {
+        Self::build(schema, &[], false)
+    }
+
+    fn build(schema: &DFSchema, exclude: &[String], list: bool) -> Self {
+        let columns: Vec<String> = label_columns(schema)
+            .iter()
+            .map(|label| label.schema_name().to_string())
+            .filter(|name| !exclude.contains(name))
+            .collect();
+
+        // An empty list hashes as nothing, so the same hash function serves both.
+        let none = || lit(ScalarValue::try_from(&labels_type()).expect("a list has a null"));
+        let mut hash = vec![if list { col(LABELS) } else { none() }];
+        let mut carry = Vec::new();
+        if list {
+            carry.extend([lit(LABELS), col(LABELS)]);
+        }
+        for name in &columns {
+            hash.push(lit(name.clone()));
+            hash.push(col(name));
+            carry.push(lit(name.clone()));
+            carry.push(col(name));
+        }
+
+        Self {
+            columns,
+            exclude: exclude.to_vec(),
+            list,
+            hash: series_hash(exclude.to_vec()).call(hash),
+            carry: named_struct(carry),
+        }
+    }
+
+    /// The grouping key, as a column once it has been computed.
+    pub(super) fn hash(&self) -> DfExpr {
+        self.hash.clone()
+    }
+
+    /// What to compute alongside the key, where the aggregate cannot see the
+    /// pipeline's columns any more.
+    pub(super) fn before(&self) -> Vec<DfExpr> {
+        vec![
+            self.hash.clone().alias(SERIES_KEY),
+            self.carry.clone().alias(SERIES_CARRY),
+        ]
+    }
+
+    /// The group-by columns of an aggregate that follows `before`.
+    pub(super) fn keys() -> Vec<DfExpr> {
+        vec![col(SERIES_KEY)]
+    }
+
+    /// The aggregate that keeps a series' labels: the key says which rows are one
+    /// series, so any of them has the labels.
+    pub(super) fn keep(&self, carried: bool) -> DfExpr {
+        let source = match carried {
+            true => col(SERIES_CARRY),
+            false => self.carry.clone(),
+        };
+        keep_first().call(vec![source]).alias(SERIES_CARRY)
+    }
+
+    /// The label columns and the `labels` list, read back out of what `keep`
+    /// kept — the shape every consumer of a series already expects.
+    pub(super) fn unpack(&self) -> Vec<DfExpr> {
+        let mut columns: Vec<DfExpr> = self
+            .columns
+            .iter()
+            .map(|name| get_field(col(SERIES_CARRY), name.as_str()).alias(name))
+            .collect();
+
+        if !self.list {
+            columns.push(
+                lit(ScalarValue::try_from(&labels_type()).expect("a list has a null")).alias(LABELS),
+            );
+            return columns;
+        }
+
+        let list = get_field(col(SERIES_CARRY), LABELS);
+        columns.push(match self.exclude.is_empty() {
+            true => list.alias(LABELS),
+            false => labels_without()
+                .call(
+                    [list]
+                        .into_iter()
+                        .chain(self.exclude.iter().map(|name| lit(name.clone())))
+                        .collect(),
+                )
+                .alias(LABELS),
+        });
+        columns
+    }
 }
 
 /// The label columns of `schema`, in schema order.

@@ -50,6 +50,12 @@ enum Kind {
         gateway: IndexGateway,
         table: Option<Arc<LokiTable>>,
     },
+    /// Any provider, for a caller that has built its own table: a benchmark
+    /// over a handful of chunks, say, which has no index to ask.
+    Provider {
+        table: Arc<dyn datafusion::catalog::TableProvider>,
+        provides_labels: bool,
+    },
 }
 
 impl Catalog {
@@ -59,6 +65,23 @@ impl Catalog {
         Self {
             kind: Kind::Files(Arc::new(LogTable::new(pattern.clone()))),
             name: pattern,
+        }
+    }
+
+    /// A catalog over a provider the caller built. `provides_labels` says
+    /// whether it carries Loki's per-entry labels in the `labels` column, as
+    /// `provides_labels` does for a Loki source.
+    pub fn from_provider(
+        name: impl Into<String>,
+        table: Arc<dyn datafusion::catalog::TableProvider>,
+        provides_labels: bool,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            kind: Kind::Provider {
+                table,
+                provides_labels,
+            },
         }
     }
 
@@ -145,7 +168,13 @@ impl Catalog {
     /// schema. Anything that reads a label has to look there as well as in the
     /// line, and a series' identity has to include it.
     pub fn provides_labels(&self) -> bool {
-        matches!(self.kind, Kind::Loki { .. })
+        match &self.kind {
+            Kind::Loki { .. } => true,
+            Kind::Provider {
+                provides_labels, ..
+            } => *provides_labels,
+            _ => false,
+        }
     }
 
     /// The index service this catalog has, if it has one.
@@ -200,6 +229,10 @@ impl Catalog {
                 table: Some(table), ..
             } => {
                 let source = provider_as_source(Arc::clone(table) as Arc<_>);
+                LogicalPlanBuilder::scan(reference, source, None)
+            }
+            Kind::Provider { table, .. } => {
+                let source = provider_as_source(Arc::clone(table));
                 LogicalPlanBuilder::scan(reference, source, None)
             }
             // Saying so beats answering a query with nothing, which is what an

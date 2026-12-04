@@ -23,11 +23,17 @@ prost = "0.14.6"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
 snap = "1.1.2"
+tikv-jemallocator = { version = "0.7.0", features = ["background_threads"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 tokio-stream = "0.1.19"
 tonic = "0.14.9"
 tonic-prost = "0.14.9"
 tower = { version = "0.5.3", features = ["util"] }
+
+[features]
+default = ["jemalloc"]
+# glibc's malloc keeps what a query freed; see main.rs.
+jemalloc = ["dep:tikv-jemallocator"]
 
 [dev-dependencies]
 dhat = "0.3.3"

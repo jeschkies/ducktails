@@ -21,6 +21,9 @@ x-loki: &loki
   # work, and unpinned it does that work on whichever core the engine under
   # measurement is using. The two queriers override this.
   cpuset: "${CPUSET_SHARED:-8-9}"
+  # SELinux (Fedora) otherwise denies the bind mounts below. The corpus is
+  # read-only, so there is nothing to protect by relabelling it.
+  security_opt: ["label=disable"]
   volumes:
     - ./loki.yaml:/etc/loki/loki.yaml:ro
     - ./data/storage:/store:ro
@@ -34,6 +37,9 @@ services:
   index-gateway:
     <<: *loki
     command: ["-config.file=/etc/loki/loki.yaml", "-target=index-gateway"]
+    # For `run.sh export`, which reads the corpus through the index once to write
+    # it as Parquet. Loopback only: nothing else has a reason to ask.
+    ports: ["127.0.0.1:9195:9095"]
 
   # ---- path A: Loki's querier ------------------------------------------------
   scheduler-a:
@@ -92,6 +98,28 @@ services:
     # `LokiTable::open`; let Docker do the waiting rather than lengthening it.
     restart: on-failure
     cpuset: "${CPUSET_B:-4-7}"
+    security_opt: ["label=disable"]
+
+  # ---- path C: ducktails over Parquet, on its own ---------------------------
+  # No scheduler, no frontend, no index gateway: the Parquet files are the whole
+  # read path, and the HTTP API is answered by the process itself. That is the
+  # point of the comparison, and also why it is not like for like — path A pays a
+  # frontend that decodes and re-encodes every response, on a core of its own,
+  # which this path has no equivalent of.
+  ducktails-parquet:
+    image: ducktails:bench
+    build: ..
+    command:
+      - serve
+      - file:///parquet/
+      - --listen
+      - 0.0.0.0:3100
+    volumes:
+      # A directory per layout: the service reads every file under it.
+      - ./data/${PARQUET_DIR:-parquet}:/parquet:ro
+    ports: ["3103:3100"]
+    cpuset: "${CPUSET_B:-4-7}"
+    security_opt: ["label=disable"]
 
   # ---- the comparison ---------------------------------------------------------
   # Published for amd64 only, which is what the benchmark box is. On Apple

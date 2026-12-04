@@ -18,11 +18,11 @@ use datafusion::logical_expr::{Expr as DfExpr, LogicalPlan, cast, col, lit};
 use crate::catalog::Catalog;
 use crate::parser::{Grouping, RangeAggregation, RangeOp, VectorAggregation, VectorOp};
 use crate::query::Query;
-use crate::table::{LABELS, LINE, TIMESTAMP, VALUE};
-use crate::udf::{label_value, labels_fingerprint, labels_without};
+use crate::table::{LINE, TIMESTAMP, VALUE};
 
 use super::pipeline::{
-    Labels, catalog_schema, label_columns, label_expr, log_builder, series_labels, shredded_labels,
+    Labels, SERIES_KEY, Series, catalog_schema, label_expr, log_builder,
+    shredded_labels,
 };
 use super::{MAX_POINTS, instant};
 
@@ -159,49 +159,96 @@ enum GroupBy<'a> {
     Grouping(Option<&'a Grouping>),
 }
 
-/// The columns a grouping keys on, read off the pipeline.
-///
-/// `by (…)` names its labels, so each becomes a column of its own and the result
-/// reads like any other. `without (…)` cannot: which labels remain depends on
-/// the data, so the key is the label *set* with those names removed, and the
-/// output layer renders it from the `labels` column.
-fn grouping_keys(grouping: Option<&Grouping>, schema: &DFSchema) -> Vec<DfExpr> {
-    match grouping {
-        Some(Grouping::By(names)) => names
-            .iter()
-            .map(|name| label_expr(name, schema, Labels::Set).alias(name))
-            .collect(),
-        Some(Grouping::Without(names)) => vec![without_labels(series_labels(schema), names)],
-        // No grouping collapses everything into one series.
-        None => Vec::new(),
-    }
+/// What a grouping keys on.
+enum Keys {
+    /// Labels named by `by (…)`, or the catalog's own: each is a column of the
+    /// result and reads like any other.
+    Columns(Vec<DfExpr>),
+    /// A label *set* — what `without (…)` leaves, or everything a row carries —
+    /// which cannot be named, so it is hashed and the labels carried alongside.
+    Hashed(Series),
 }
 
-/// The same, applied to a label set that an inner aggregate already built.
-fn regrouping_keys(grouping: Option<&Grouping>) -> Vec<DfExpr> {
-    match grouping {
-        Some(Grouping::By(names)) => names
-            .iter()
-            .map(|name| {
-                label_value()
-                    .call(vec![col(LABELS), lit(name.clone())])
-                    .alias(name)
-            })
-            .collect(),
-        Some(Grouping::Without(names)) => vec![without_labels(col(LABELS), names)],
-        None => Vec::new(),
+impl Keys {
+    /// The group-by expressions of an aggregate over rows that have the labels.
+    fn group(&self) -> Vec<DfExpr> {
+        match self {
+            Keys::Columns(columns) => columns.clone(),
+            Keys::Hashed(series) => vec![series.hash().alias(SERIES_KEY)],
+        }
     }
-}
 
-fn without_labels(labels: DfExpr, names: &[String]) -> DfExpr {
-    labels_without()
-        .call(
-            [labels]
-                .into_iter()
-                .chain(names.iter().map(|name| lit(name.clone())))
+    /// What such an aggregate keeps besides the key, so the labels survive it.
+    fn kept(&self) -> Vec<DfExpr> {
+        match self {
+            Keys::Columns(_) => Vec::new(),
+            Keys::Hashed(series) => vec![series.keep(false)],
+        }
+    }
+
+    /// The label columns of the aggregate's result.
+    fn output(&self) -> Vec<DfExpr> {
+        match self {
+            Keys::Columns(columns) => columns
+                .iter()
+                .map(|label| col(label.schema_name().to_string()))
                 .collect(),
-        )
-        .alias(LABELS)
+            Keys::Hashed(series) => series.unpack(),
+        }
+    }
+
+    /// As `group`, for a query that has to evaluate the keys *before* an unnest
+    /// and group on them after it.
+    fn before(&self) -> Vec<DfExpr> {
+        match self {
+            Keys::Columns(columns) => columns
+                .iter()
+                .map(|label| label.clone().alias(label.schema_name().to_string()))
+                .collect(),
+            Keys::Hashed(series) => series.before(),
+        }
+    }
+
+    /// The group-by columns once `before` has been computed.
+    fn after(&self) -> Vec<DfExpr> {
+        match self {
+            Keys::Columns(columns) => columns
+                .iter()
+                .map(|label| col(label.schema_name().to_string()))
+                .collect(),
+            Keys::Hashed(_) => Series::keys(),
+        }
+    }
+
+    /// As `kept`, once `before` has been computed.
+    fn kept_after(&self) -> Vec<DfExpr> {
+        match self {
+            Keys::Columns(_) => Vec::new(),
+            Keys::Hashed(series) => vec![series.keep(true)],
+        }
+    }
+}
+
+/// The keys a grouping asks for, read off `schema`.
+///
+/// `by (…)` names its labels, so each becomes a column of its own. `without (…)`
+/// cannot: which labels remain depends on the data, so the key is a hash of the
+/// set with those names removed, and the labels are carried to be rendered.
+///
+/// `schema` is the pipeline's, or — to group again over an aggregate's result —
+/// that result's: the same rules read the same columns.
+fn grouping_keys(grouping: Option<&Grouping>, schema: &DFSchema) -> Keys {
+    match grouping {
+        Some(Grouping::By(names)) => Keys::Columns(
+            names
+                .iter()
+                .map(|name| label_expr(name, schema, Labels::Set).alias(name))
+                .collect(),
+        ),
+        Some(Grouping::Without(names)) => Keys::Hashed(Series::new(schema, names)),
+        // No grouping collapses everything into one series.
+        None => Keys::Columns(Vec::new()),
+    }
 }
 
 /// One aggregate over the window, keyed as `group_by` says.
@@ -224,18 +271,18 @@ fn plan_range_samples(
 
     let builder = log_builder(catalog, &aggregation.query, shred.as_deref())?;
     let schema = Arc::new(builder.schema().as_ref().clone());
-    let series: Vec<DfExpr> = match group_by {
+    let series = match group_by {
         // Every label the row carries, where the catalog carries some: Loki's
         // structured metadata is part of a stream's identity, so an ungrouped
         // `count_over_time` fans out per trace id exactly as it does there.
         GroupBy::CatalogLabels if catalog.provides_labels() => {
-            vec![series_labels(&schema).alias(LABELS)]
+            Keys::Hashed(Series::new(&schema, &[]))
         }
         // Otherwise the catalog's own labels, not the pipeline's: a shredded
         // column is a column like any other, and taking it as part of the series
         // key would make `count_over_time({} | logfmt | level="error" [5m])` key
         // on `level` only because the filter mentioned it.
-        GroupBy::CatalogLabels => label_columns(&catalog_schema),
+        GroupBy::CatalogLabels => Keys::Hashed(Series::of_columns(&catalog_schema)),
         GroupBy::Grouping(grouping) => grouping_keys(grouping, &schema),
     };
 
@@ -246,17 +293,9 @@ fn plan_range_samples(
             DataFusionError::Plan(format!("a range of {:?} is too long", aggregation.range))
         })?;
 
-        // The series expressions are evaluated once here, because the aggregate
-        // below groups by the *unnested* rows and cannot see the pipeline's
-        // columns any more.
-        let named: Vec<DfExpr> = series
-            .iter()
-            .map(|label| label.clone().alias(label.schema_name().to_string()))
-            .collect();
-        let keys: Vec<DfExpr> = series
-            .iter()
-            .map(|label| col(label.schema_name().to_string()))
-            .collect();
+        // The keys are evaluated once here, because the aggregate below groups
+        // by the *unnested* rows and cannot see the pipeline's columns any more.
+        let keys = series.after();
 
         return builder
             // Anything too old to reach the first instant, or newer than the
@@ -267,7 +306,8 @@ fn plan_range_samples(
                     .and(col(TIMESTAMP).lt_eq(instant(grid.last))),
             )?
             .project(
-                named
+                series
+                    .before()
                     .into_iter()
                     .chain([col(LINE), row_instants(&grid, range).alias(INSTANTS)])
                     .collect::<Vec<_>>(),
@@ -281,7 +321,10 @@ fn plan_range_samples(
                     .cloned()
                     .chain([col(INSTANTS)])
                     .collect::<Vec<_>>(),
-                vec![value.alias(VALUE)],
+                [value.alias(VALUE)]
+                    .into_iter()
+                    .chain(series.kept_after())
+                    .collect::<Vec<_>>(),
             )?
             // Samples ascend in time within a series, which is part of the
             // answer: a matrix whose points are shuffled is not a time series.
@@ -292,7 +335,9 @@ fn plan_range_samples(
                     .collect::<Vec<_>>(),
             )?
             .project(
-                keys.into_iter()
+                series
+                    .output()
+                    .into_iter()
                     .chain([
                         cast(
                             col(INSTANTS),
@@ -312,11 +357,17 @@ fn plan_range_samples(
                 .gt(instant(start))
                 .and(col(TIMESTAMP).lt_eq(instant(end))),
         )?
-        .aggregate(series.clone(), vec![value.alias(VALUE)])?
+        .aggregate(
+            series.group(),
+            [value.alias(VALUE)]
+                .into_iter()
+                .chain(series.kept())
+                .collect::<Vec<_>>(),
+        )?
         .project(
             series
-                .iter()
-                .map(|label| col(label.schema_name().to_string()))
+                .output()
+                .into_iter()
                 .chain([instant(end).alias(TIMESTAMP), sample.alias(VALUE)])
                 .collect::<Vec<_>>(),
         )?
@@ -377,7 +428,7 @@ pub(super) fn plan_vector_aggregation(
 
     // No shredding: the series key is the whole label set.
     let builder = log_builder(catalog, &aggregation.inner.query, None)?;
-    let series = series_labels(builder.schema());
+    let series = Keys::Hashed(Series::new(builder.schema(), &[]));
 
     // Per series, inside the window.
     let samples = builder
@@ -386,12 +437,24 @@ pub(super) fn plan_vector_aggregation(
                 .gt(instant(start))
                 .and(col(TIMESTAMP).lt_eq(instant(end))),
         )?
-        .aggregate(vec![series.alias(LABELS)], vec![value.alias(VALUE)])?
-        .project(vec![col(LABELS), sample.alias(VALUE)])?;
+        .aggregate(
+            series.group(),
+            [value.alias(VALUE)]
+                .into_iter()
+                .chain(series.kept())
+                .collect::<Vec<_>>(),
+        )?
+        .project(
+            series
+                .output()
+                .into_iter()
+                .chain([sample.alias(VALUE)])
+                .collect::<Vec<_>>(),
+        )?;
 
-    // Then across them, keyed on what the grouping asks for — read off the label
-    // set the inner aggregate produced.
-    let group = regrouping_keys(aggregation.grouping.as_ref());
+    // Then across them, keyed on what the grouping asks for — read off the
+    // columns the inner aggregate produced, which carry the series' labels.
+    let group = grouping_keys(aggregation.grouping.as_ref(), samples.schema());
 
     let combined = match aggregation.op {
         VectorOp::Sum => sum(col(VALUE)),
@@ -404,11 +467,17 @@ pub(super) fn plan_vector_aggregation(
     };
 
     samples
-        .aggregate(group.clone(), vec![combined.alias(VALUE)])?
+        .aggregate(
+            group.group(),
+            [combined.alias(VALUE)]
+                .into_iter()
+                .chain(group.kept())
+                .collect::<Vec<_>>(),
+        )?
         .project(
             group
-                .iter()
-                .map(|key| col(key.schema_name().to_string()))
+                .output()
+                .into_iter()
                 .chain([instant(end).alias(TIMESTAMP), col(VALUE)])
                 .collect::<Vec<_>>(),
         )?
@@ -418,7 +487,7 @@ pub(super) fn plan_vector_aggregation(
 /// Plans `avg by (…)` and `count by (…)` as a single aggregate.
 ///
 /// Both want the number of series in each group, which a distinct count of
-/// `labels_fingerprint` gives for the price of a `u64` per series rather than a
+/// `series_hash` gives for the price of 16 bytes per series rather than a
 /// group key per series:
 ///
 /// - `count` *is* that number;
@@ -436,7 +505,7 @@ fn plan_counted_series(
     let schema = Arc::new(builder.schema().as_ref().clone());
 
     let group = grouping_keys(aggregation.grouping.as_ref(), &schema);
-    let series = count_distinct(labels_fingerprint().call(vec![series_labels(&schema)]));
+    let series = count_distinct(Series::new(&schema, &[]).hash());
 
     let aggregates = match aggregation.op {
         VectorOp::Count => vec![series.alias(VALUE)],
@@ -464,11 +533,14 @@ fn plan_counted_series(
                 .gt(instant(start))
                 .and(col(TIMESTAMP).lt_eq(instant(end))),
         )?
-        .aggregate(group.clone(), aggregates)?
+        .aggregate(
+            group.group(),
+            aggregates.into_iter().chain(group.kept()).collect::<Vec<_>>(),
+        )?
         .project(
             group
-                .iter()
-                .map(|label| col(label.schema_name().to_string()))
+                .output()
+                .into_iter()
                 .chain([instant(end).alias(TIMESTAMP), sample.alias(VALUE)])
                 .collect::<Vec<_>>(),
         )?

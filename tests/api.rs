@@ -143,7 +143,15 @@ async fn metric_queries_over_an_instant_and_a_range() {
     // `a.log` holds lines at 10:00, 10:02 and 10:04, so every instant from 10:00
     // to 10:05 has something in its window: six samples, rising then falling as
     // the 10:00 line drops out of the last one.
-    let samples: Vec<&str> = series[0]["values"]
+    // By name, not position: a series is keyed on a hash of its labels, which
+    // orders them deterministically but not alphabetically.
+    let named = |suffix: &str| {
+        series
+            .iter()
+            .find(|s| s["metric"]["filename"].as_str().is_some_and(|f| f.ends_with(suffix)))
+            .unwrap_or_else(|| panic!("no series for {suffix}: {body}"))
+    };
+    let samples: Vec<&str> = named("a.log")["values"]
         .as_array()
         .expect("values")
         .iter()
@@ -154,7 +162,7 @@ async fn metric_queries_over_an_instant_and_a_range() {
     // `b.log` holds one line, at 10:03, so the instants before it have no window
     // to report on and no sample is invented for them.
     assert_eq!(
-        series[1]["values"].as_array().expect("values").len(),
+        named("b.log")["values"].as_array().expect("values").len(),
         3,
         "10:03, 10:04 and 10:05 only: {body}"
     );

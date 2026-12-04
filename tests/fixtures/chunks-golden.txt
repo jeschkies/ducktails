@@ -1,0 +1,40 @@
+logs | {} | 825 | 7131 | 6367413311e3cd57
+logs | {env="staging"} | 825 | 7131 | 6367413311e3cd57
+logs | {env="prod"} | 0 | 0 | cbf29ce484222325
+logs | {env!="staging"} | 0 | 0 | cbf29ce484222325
+logs | {env=~"stag.*"} | 825 | 7131 | 6367413311e3cd57
+logs | {service_name="syslog", region="us-east-1"} | 825 | 7131 | 6367413311e3cd57
+logs | {} |= "systemd" | 825 | 7131 | 6367413311e3cd57
+logs | {} != "systemd" | 0 | 0 | cbf29ce484222325
+logs | {} | level="error" | 233 | 1839 | 2d9689cb80d0dde2
+logs | {} | trace_id=~".+" | 721 | 2163 | 780e381d9d81f5e0
+logs | {env="staging"} | detected_level="info" | 194 | 1812 | fb49f7f5bddaa9c5
+logs | {} | env="staging" | 825 | 7131 | 6367413311e3cd57
+logs | {} | pod=~"pod-2.*" | 825 | 7131 | 6367413311e3cd57
+logs | {} | region!="eu-west-1" | 825 | 7131 | 6367413311e3cd57
+logs | {} | namespace="namespace-34" | level="error" | 233 | 1839 | 2d9689cb80d0dde2
+logs | {env="staging"} | pod=~"pod-2.*" | 825 | 7131 | 6367413311e3cd57
+logs | {} | pod!~"pod-1.*" | region="us-east-1" | 825 | 7131 | 6367413311e3cd57
+instant | count_over_time({}[24h]) | 825 | 825 | 4d04500f76bceb79
+instant | count_over_time({env="staging"}[24h]) | 825 | 825 | 4d04500f76bceb79
+instant | count_over_time({env="prod"}[24h]) | 0 | 0 | cbf29ce484222325
+instant | sum(count_over_time({}[24h])) | 1 | 1 | 02fff36b4084f58d
+instant | sum by (env) (count_over_time({}[24h])) | 1 | 1 | 74063334a9d13af3
+instant | sum by (level) (count_over_time({}[24h])) | 4 | 4 | 179950b0f4cf6706
+instant | sum by (env, level) (count_over_time({}[24h])) | 4 | 4 | 61d773ff4ea0b932
+instant | sum without (pod) (count_over_time({}[24h])) | 825 | 825 | 57b96a3d69ffc99f
+instant | sum without (pod, level) (count_over_time({}[24h])) | 825 | 825 | b1e2ca1ea7d3df43
+instant | avg by (env) (count_over_time({}[24h])) | 1 | 1 | 73c51077d7994185
+instant | avg by (level) (count_over_time({}[24h])) | 4 | 4 | 6f1731cb4bf90483
+instant | count by (env) (count_over_time({}[24h])) | 1 | 1 | f5fccc79caf6456a
+instant | count by (level) (count_over_time({}[24h])) | 4 | 4 | 649c637e31c75bc6
+instant | count(count_over_time({}[24h])) | 1 | 1 | 8a33af434740d984
+instant | min by (level) (count_over_time({}[24h])) | 4 | 4 | 65bf851ac129fc6e
+instant | max by (level) (count_over_time({}[24h])) | 4 | 4 | da2c81f4f03056dc
+instant | max without (pod) (count_over_time({}[24h])) | 825 | 825 | 57b96a3d69ffc99f
+instant | rate({}[24h]) | 825 | 825 | dc7a81d170bfad2e
+instant | bytes_over_time({}[24h]) | 825 | 825 | 2ba1350da1527846
+stepped | count_over_time({}[1h]) | 817 | 5051 | 41f6f5e232b61bca
+stepped | sum by (level) (count_over_time({}[1h])) | 4 | 285 | 562596c959e97059
+stepped | sum by (env) (count_over_time({}[1h])) | 1 | 72 | 4173760f6ca3052c
+stepped | sum without (pod) (count_over_time({}[1h])) | 817 | 5051 | 9ece91efd07e9f08

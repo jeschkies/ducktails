@@ -21,7 +21,8 @@ def ask(port):
     url = (
         f"http://localhost:{port}/loki/api/v1/query_range?"
         + urllib.parse.urlencode(
-            {"query": QUERY, "start": START, "end": END, "limit": LIMIT, "step": STEP}
+            {"query": QUERY, "start": START + "000000000", "end": END + "000000000",
+             "limit": LIMIT, "step": STEP}
         )
     )
     out = subprocess.run(["curl", "-s", "-m", "300", url], capture_output=True, text=True).stdout
@@ -41,7 +42,8 @@ def normalise(answer):
         series[key] = frozenset(tuple(v) for v in values)
     return kind, series
 
-a, b = ask(3101), ask(3102)
+import os
+a, b = ask(3101), ask(int(os.environ.get("B_PORT", "3102")))
 for name, answer in (("loki", a), ("ducktails", b)):
     if "error" in answer or answer.get("status") != "success":
         print(f"  {name} failed: {answer.get('error', answer)}"[:140])

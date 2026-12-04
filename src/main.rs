@@ -19,6 +19,15 @@ use ducktails::server;
 use ducktails::table::{LINE, TIMESTAMP, is_label};
 use ducktails::units::parse_duration;
 
+/// jemalloc rather than glibc's malloc. A query fans out over every core and
+/// frees what it built when it ends; glibc keeps that in per-thread arenas
+/// and, with queries overlapping, never gives it back. Measured on a ten minute
+/// `count_over_time`: 2.2 GB resident after a burst of eight queries, 238 MB
+/// once `malloc_trim` ran. jemalloc's background thread returns it on its own.
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// Like DuckDB but for logs.
 ///
 /// Subcommands rather than DuckDB's bare `FILENAME SQL`, because serving is not
@@ -39,6 +48,8 @@ enum Command {
     Serve(ServeArgs),
     /// Answer queries as a worker on Loki's query-scheduler
     Querier(QuerierArgs),
+    /// Write a catalog's lines as one Parquet file, for the Parquet catalog to read
+    Export(ExportArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -126,6 +137,42 @@ struct QuerierArgs {
     /// Also serve the HTTP API, for a readiness probe or a direct query
     #[arg(long, value_name = "ADDR")]
     listen: Option<String>,
+}
+
+#[derive(clap::Args, Debug)]
+struct ExportArgs {
+    /// Anything `Catalog` can open; `loki://…?chunks=…` is the usual one
+    #[arg(value_name = "SOURCE", value_parser = parse_source)]
+    source: String,
+
+    /// The Parquet file to write
+    #[arg(value_name = "FILE")]
+    file: std::path::PathBuf,
+
+    /// Start of the window, exclusive, RFC3339
+    #[arg(long, value_name = "RFC3339")]
+    from: DateTime<Utc>,
+
+    /// End of the window, inclusive, RFC3339
+    #[arg(long, value_name = "RFC3339")]
+    to: DateTime<Utc>,
+
+    /// Structured metadata keys to write as columns; every key in the window if
+    /// unset. A key that is also a stream label is written as `<key>_extracted`,
+    /// as Loki names it
+    #[arg(long, value_delimiter = ',', value_name = "KEY,...")]
+    metadata: Option<Vec<String>>,
+
+    /// Columns to sort by, most significant first. The order is the layout: it
+    /// decides which row groups a filter can skip. `timestamp` is the default
+    /// because every query has a window, so every query can skip by time; a
+    /// leading label would also skip by selector but scatter each window
+        #[arg(long, value_delimiter = ',', default_value = "timestamp")]
+    sort_by: Vec<String>,
+
+    /// Rows per row group, the unit that statistics pruning skips
+    #[arg(long, default_value_t = 131_072)]
+    row_group_rows: usize,
 }
 
 /// The formats `--output` accepts. A separate enum from `output::Format` so the
@@ -257,6 +304,7 @@ async fn main() {
         Command::Query(args) => run_query(args).await,
         Command::Serve(args) => serve(args).await,
         Command::Querier(args) => querier(args).await,
+        Command::Export(args) => export(args).await,
     };
 
     if let Err(e) = result {
@@ -348,4 +396,28 @@ async fn serve(args: &ServeArgs) -> Result<()> {
     let catalog = Catalog::open(&args.source, &ctx.state()).await?;
 
     server::serve(&args.listen, Arc::new(server::Api::new(ctx, catalog))).await
+}
+
+async fn export(args: &ExportArgs) -> Result<()> {
+    let ctx = SessionContext::new();
+    let catalog = Catalog::open(&args.source, &ctx.state()).await?;
+
+    let layout = ducktails::export::Layout {
+        from: args.from,
+        to: args.to,
+        metadata: args.metadata.clone(),
+        sort_by: args.sort_by.clone(),
+        row_group_rows: args.row_group_rows,
+    };
+
+    let started = std::time::Instant::now();
+    let rows = ducktails::export::parquet(&ctx, &catalog, &args.file, &layout).await?;
+    let bytes = std::fs::metadata(&args.file).map(|m| m.len()).unwrap_or(0);
+    eprintln!(
+        "wrote {rows} rows to {} ({:.0} MB) in {:.0?}",
+        args.file.display(),
+        bytes as f64 / 1e6,
+        started.elapsed()
+    );
+    Ok(())
 }

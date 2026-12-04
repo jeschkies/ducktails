@@ -7,6 +7,11 @@
 //!
 //! Or `scripts/alloc-flamegraph.sh`, which renders the result.
 //!
+//! `SOURCE=file:///data/parquet/ FROM=2024-01-01T10:00:00Z TO=2024-01-01T10:10:00Z`
+//! profiles a real dataset instead of the generated one; `PARTITIONS` sets
+//! `target_partitions` (default 1). dhat's `gb` figures in the JSON are what was
+//! live at the high-water mark, which is the number a memory spike is about.
+//!
 //! Writes `dhat-heap.json`, which DHAT's viewer reads
 //! (<https://nnethercote.github.io/dh_view/dh_view.html>) and
 //! `dhat-to-flamegraph` turns into an SVG.
@@ -68,21 +73,37 @@ async fn main() -> Result<()> {
     // The fixture is written before profiling starts, so it does not show up in
     // the results.
     let (_dir, pattern) = logfmt_file();
+    let source = std::env::var("SOURCE").ok();
+    let instant = |name: &str| std::env::var(name).ok().map(|v| v.parse::<DateTime<Utc>>().expect(name));
+
+    let partitions = std::env::var("PARTITIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new().with_target_partitions(partitions),
+    );
+    // Opened before profiling, like the fixture: listing and reading a footer is
+    // not what is being asked about.
+    let catalog = match &source {
+        Some(source) => Catalog::open(source, &ctx.state()).await?,
+        None => Catalog::files(&pattern),
+    };
     let _profiler = dhat::Profiler::new_heap();
 
     let ast = Parser::parse(&text).expect("query must parse");
     let now: DateTime<Utc> = NOW.parse().expect("instant");
-    let query = Query::new(ast)
-        .with_start(Some(now - TimeDelta::seconds(LINES as i64)))
-        .with_end(Some(now))
-        .with_step(step);
+    let (start, end) = match &source {
+        Some(_) => (instant("FROM"), instant("TO")),
+        None => (Some(now - TimeDelta::seconds(LINES as i64)), Some(now)),
+    };
+    let query = Query::new(ast).with_start(start).with_end(end).with_step(step);
 
-    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-    let batches = ctx
-        .execute_logical_plan(plan(&Catalog::files(&pattern), &query)?)
-        .await?
-        .collect()
-        .await?;
+    let logical = plan(&catalog, &query)?;
+    if std::env::var_os("EXPLAIN").is_some() {
+        eprintln!("{}", logical.display_indent());
+    }
+    let batches = ctx.execute_logical_plan(logical).await?.collect().await?;
 
     let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     eprintln!("{text}: {rows} rows");

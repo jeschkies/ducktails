@@ -78,8 +78,12 @@ const START = Number(__ENV.START || 1704067200); // 2024-01-01T00:00:00Z
 const END = Number(__ENV.END || 1704153600); // 2024-01-02T00:00:00Z
 
 export default function () {
-  const start = START;
-  const end = END;
+  // Nanoseconds, as a string: Loki reads an integer timestamp as nanoseconds,
+  // and a path with no frontend in front of it (which turns seconds into the
+  // nanoseconds the querier wants) would otherwise read 1970. Appending to the
+  // text keeps the digits exact, where a float would not.
+  const start = `${START}000000000`;
+  const end = `${END}000000000`;
 
   const url =
     `${__ENV.TARGET}/loki/api/v1/query_range?` +
