@@ -169,66 +169,6 @@ pub fn selector(labels: &[String], filters: &[Expr]) -> String {
     format!("{{{}}}", matchers.join(","))
 }
 
-#[cfg(test)]
-mod tests {
-    use datafusion::logical_expr::{col, lit};
-
-    use super::*;
-
-    fn labels() -> Vec<String> {
-        vec!["env".to_string(), "region".to_string()]
-    }
-
-    /// What the planner hands a scan for `{env="prod"}` over a stream label
-    /// column: the literal has been coerced to the column's own type.
-    #[test]
-    fn a_dictionary_literal_is_still_a_matcher() {
-        let literal = ScalarValue::Dictionary(
-            Box::new(DataType::Int32),
-            Box::new(ScalarValue::Utf8(Some("prod".to_string()))),
-        );
-        let filters = [col("env").eq(lit(literal))];
-
-        assert_eq!(selector(&labels(), &filters), r#"{env="prod"}"#);
-    }
-
-    #[test]
-    fn plain_and_view_literals_are_matchers_too() {
-        let filters = [
-            col("env").eq(lit("prod")),
-            col("region").eq(lit(ScalarValue::Utf8View(Some("us".to_string())))),
-        ];
-
-        assert_eq!(selector(&labels(), &filters), r#"{env="prod",region="us"}"#);
-    }
-
-    #[test]
-    fn only_equality_on_a_label_column_is_pushed() {
-        let filters = [
-            col("env").not_eq(lit("prod")),
-            col("pod").eq(lit("p1")),
-            col("region").eq(lit("us")),
-        ];
-
-        assert_eq!(selector(&labels(), &filters), r#"{region="us"}"#);
-    }
-
-    #[test]
-    fn with_no_equality_it_asks_for_every_stream_that_has_a_label() {
-        assert_eq!(selector(&labels(), &[]), r#"{env=~".+"}"#);
-        // Not an equality, so it does not narrow the index's answer.
-        let filters = [col("env").not_eq(lit("prod"))];
-        assert_eq!(selector(&labels(), &filters), r#"{env=~".+"}"#);
-    }
-
-    #[test]
-    fn a_quote_in_a_value_is_escaped() {
-        let filters = [col("env").eq(lit(r#"a"b"#))];
-
-        assert_eq!(selector(&labels(), &filters), r#"{env="a\"b"}"#);
-    }
-}
-
 /// The window a scan covers, read off the timestamp filters.
 ///
 /// Loki's index needs one — "every chunk ever" is not a question it will answer
@@ -301,5 +241,65 @@ impl TableProvider for LokiTable {
             projection,
             state.config().target_partitions(),
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::logical_expr::{col, lit};
+
+    use super::*;
+
+    fn labels() -> Vec<String> {
+        vec!["env".to_string(), "region".to_string()]
+    }
+
+    /// What the planner hands a scan for `{env="prod"}` over a stream label
+    /// column: the literal has been coerced to the column's own type.
+    #[test]
+    fn a_dictionary_literal_is_still_a_matcher() {
+        let literal = ScalarValue::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(ScalarValue::Utf8(Some("prod".to_string()))),
+        );
+        let filters = [col("env").eq(lit(literal))];
+
+        assert_eq!(selector(&labels(), &filters), r#"{env="prod"}"#);
+    }
+
+    #[test]
+    fn plain_and_view_literals_are_matchers_too() {
+        let filters = [
+            col("env").eq(lit("prod")),
+            col("region").eq(lit(ScalarValue::Utf8View(Some("us".to_string())))),
+        ];
+
+        assert_eq!(selector(&labels(), &filters), r#"{env="prod",region="us"}"#);
+    }
+
+    #[test]
+    fn only_equality_on_a_label_column_is_pushed() {
+        let filters = [
+            col("env").not_eq(lit("prod")),
+            col("pod").eq(lit("p1")),
+            col("region").eq(lit("us")),
+        ];
+
+        assert_eq!(selector(&labels(), &filters), r#"{region="us"}"#);
+    }
+
+    #[test]
+    fn with_no_equality_it_asks_for_every_stream_that_has_a_label() {
+        assert_eq!(selector(&labels(), &[]), r#"{env=~".+"}"#);
+        // Not an equality, so it does not narrow the index's answer.
+        let filters = [col("env").not_eq(lit("prod"))];
+        assert_eq!(selector(&labels(), &filters), r#"{env=~".+"}"#);
+    }
+
+    #[test]
+    fn a_quote_in_a_value_is_escaped() {
+        let filters = [col("env").eq(lit(r#"a"b"#))];
+
+        assert_eq!(selector(&labels(), &filters), r#"{env="a\"b"}"#);
     }
 }

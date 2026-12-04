@@ -167,7 +167,7 @@ struct ExportArgs {
     /// decides which row groups a filter can skip. `timestamp` is the default
     /// because every query has a window, so every query can skip by time; a
     /// leading label would also skip by selector but scatter each window
-        #[arg(long, value_delimiter = ',', default_value = "timestamp")]
+    #[arg(long, value_delimiter = ',', default_value = "timestamp")]
     sort_by: Vec<String>,
 
     /// Rows per row group, the unit that statistics pruning skips

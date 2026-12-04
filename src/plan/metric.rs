@@ -21,8 +21,7 @@ use crate::query::Query;
 use crate::table::{LINE, TIMESTAMP, VALUE};
 
 use super::pipeline::{
-    Labels, SERIES_KEY, Series, catalog_schema, label_expr, log_builder,
-    shredded_labels,
+    Labels, SERIES_KEY, Series, catalog_schema, label_expr, log_builder, shredded_labels,
 };
 use super::{MAX_POINTS, instant};
 
@@ -166,7 +165,7 @@ enum Keys {
     Columns(Vec<DfExpr>),
     /// A label *set* — what `without (…)` leaves, or everything a row carries —
     /// which cannot be named, so it is hashed and the labels carried alongside.
-    Hashed(Series),
+    Hashed(Box<Series>),
 }
 
 impl Keys {
@@ -245,7 +244,7 @@ fn grouping_keys(grouping: Option<&Grouping>, schema: &DFSchema) -> Keys {
                 .map(|name| label_expr(name, schema, Labels::Set).alias(name))
                 .collect(),
         ),
-        Some(Grouping::Without(names)) => Keys::Hashed(Series::new(schema, names)),
+        Some(Grouping::Without(names)) => Keys::Hashed(Box::new(Series::new(schema, names))),
         // No grouping collapses everything into one series.
         None => Keys::Columns(Vec::new()),
     }
@@ -276,13 +275,13 @@ fn plan_range_samples(
         // structured metadata is part of a stream's identity, so an ungrouped
         // `count_over_time` fans out per trace id exactly as it does there.
         GroupBy::CatalogLabels if catalog.provides_labels() => {
-            Keys::Hashed(Series::new(&schema, &[]))
+            Keys::Hashed(Box::new(Series::new(&schema, &[])))
         }
         // Otherwise the catalog's own labels, not the pipeline's: a shredded
         // column is a column like any other, and taking it as part of the series
         // key would make `count_over_time({} | logfmt | level="error" [5m])` key
         // on `level` only because the filter mentioned it.
-        GroupBy::CatalogLabels => Keys::Hashed(Series::of_columns(&catalog_schema)),
+        GroupBy::CatalogLabels => Keys::Hashed(Box::new(Series::of_columns(&catalog_schema))),
         GroupBy::Grouping(grouping) => grouping_keys(grouping, &schema),
     };
 
@@ -428,7 +427,7 @@ pub(super) fn plan_vector_aggregation(
 
     // No shredding: the series key is the whole label set.
     let builder = log_builder(catalog, &aggregation.inner.query, None)?;
-    let series = Keys::Hashed(Series::new(builder.schema(), &[]));
+    let series = Keys::Hashed(Box::new(Series::new(builder.schema(), &[])));
 
     // Per series, inside the window.
     let samples = builder
@@ -535,7 +534,10 @@ fn plan_counted_series(
         )?
         .aggregate(
             group.group(),
-            aggregates.into_iter().chain(group.kept()).collect::<Vec<_>>(),
+            aggregates
+                .into_iter()
+                .chain(group.kept())
+                .collect::<Vec<_>>(),
         )?
         .project(
             group

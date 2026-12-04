@@ -59,7 +59,10 @@ impl AggregateUDFImpl for KeepFirst {
         true
     }
 
-    fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
+    fn create_groups_accumulator(
+        &self,
+        args: AccumulatorArgs,
+    ) -> Result<Box<dyn GroupsAccumulator>> {
         Ok(Box::new(Groups {
             data_type: args.return_field.data_type().clone(),
             pieces: Vec::new(),
@@ -77,10 +80,10 @@ struct First {
 
 impl Accumulator for First {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        if self.kept.is_null() {
-            if let Some(row) = (0..values[0].len()).find(|&row| values[0].is_valid(row)) {
-                self.kept = ScalarValue::try_from_array(&values[0], row)?;
-            }
+        if self.kept.is_null()
+            && let Some(row) = (0..values[0].len()).find(|&row| values[0].is_valid(row))
+        {
+            self.kept = ScalarValue::try_from_array(&values[0], row)?;
         }
         Ok(())
     }
@@ -253,7 +256,10 @@ mod tests {
             .as_any()
             .downcast_ref::<StringArray>()
             .expect("strings");
-        array.iter().map(|value| value.map(str::to_string)).collect()
+        array
+            .iter()
+            .map(|value| value.map(str::to_string))
+            .collect()
     }
 
     #[test]
@@ -282,9 +288,7 @@ mod tests {
 
         // Merging that state into a fresh accumulator keeps only what was kept.
         let mut merged = self::groups();
-        merged
-            .merge_batch(&state, &[0, 1, 2], 3)
-            .unwrap();
+        merged.merge_batch(&state, &[0, 1, 2], 3).unwrap();
         let later: ArrayRef = Arc::new(StringArray::from(vec!["y"]));
         merged.update_batch(&[later], &[0], None, 3).unwrap();
         assert_eq!(

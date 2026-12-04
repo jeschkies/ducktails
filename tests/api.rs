@@ -148,7 +148,11 @@ async fn metric_queries_over_an_instant_and_a_range() {
     let named = |suffix: &str| {
         series
             .iter()
-            .find(|s| s["metric"]["filename"].as_str().is_some_and(|f| f.ends_with(suffix)))
+            .find(|s| {
+                s["metric"]["filename"]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with(suffix))
+            })
             .unwrap_or_else(|| panic!("no series for {suffix}: {body}"))
     };
     let samples: Vec<&str> = named("a.log")["values"]

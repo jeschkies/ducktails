@@ -111,7 +111,11 @@ fn fixture(partitions: usize) -> Fixture {
         *times.values().iter().min().expect("rows"),
         *times.values().iter().max().expect("rows"),
     );
-    let labels: Vec<String> = decoded.labels.iter().map(|(name, _)| name.clone()).collect();
+    let labels: Vec<String> = decoded
+        .labels
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
 
     let mut refs = Vec::new();
     for i in 0..COPIES {
@@ -291,12 +295,18 @@ async fn chunk_answers_match_the_golden_file() {
     let got = digests(2).await;
 
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chunks-golden.txt");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/chunks-golden.txt"
+        );
         std::fs::write(path, &got).expect("write golden");
         return;
     }
 
-    assert_eq!(got, GOLDEN, "the answers changed; diff against the golden file");
+    assert_eq!(
+        got, GOLDEN,
+        "the answers changed; diff against the golden file"
+    );
 }
 
 /// Two partitions and one must agree: a stream label is a per-chunk constant, so

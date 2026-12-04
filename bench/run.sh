@@ -304,10 +304,15 @@ import glob, subprocess
 cid = subprocess.run(["docker", "inspect", "-f", "{{.Id}}", sys.argv[1]],
                      capture_output=True, text=True).stdout.strip()
 if cid and "anon" not in stats:
+    # Podman also has a scope for the monitor process, which matches the same id
+    # and reports nothing: take the largest, which is the container itself.
+    found = 0
     for f in glob.glob(f"/sys/fs/cgroup/**/*{cid}*/memory.stat", recursive=True):
         for line in open(f):
             if line.startswith("anon "):
-                anon = int(line.split()[1])
+                found = max(found, int(line.split()[1]))
+    if found:
+        anon = found
 print(f"{cpu} {anon}")' "$1"
 }
 

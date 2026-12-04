@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use datafusion::common::DFSchema;
 use datafusion::error::Result;
-use datafusion::scalar::ScalarValue;
 use datafusion::functions::core::expr_fn::{get_field, named_struct};
 use datafusion::functions_nested::expr_fn::array_concat;
 use datafusion::logical_expr::{Expr as DfExpr, LogicalPlanBuilder, col, lit};
+use datafusion::scalar::ScalarValue;
 
 use crate::catalog::Catalog;
 use crate::parser::{Grouping, LogQuery, Stage};
@@ -295,7 +295,8 @@ impl Series {
 
         if !self.list {
             columns.push(
-                lit(ScalarValue::try_from(&labels_type()).expect("a list has a null")).alias(LABELS),
+                lit(ScalarValue::try_from(&labels_type()).expect("a list has a null"))
+                    .alias(LABELS),
             );
             return columns;
         }

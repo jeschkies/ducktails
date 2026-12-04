@@ -74,15 +74,18 @@ async fn main() -> Result<()> {
     // the results.
     let (_dir, pattern) = logfmt_file();
     let source = std::env::var("SOURCE").ok();
-    let instant = |name: &str| std::env::var(name).ok().map(|v| v.parse::<DateTime<Utc>>().expect(name));
+    let instant = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.parse::<DateTime<Utc>>().expect(name))
+    };
 
     let partitions = std::env::var("PARTITIONS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    let ctx = SessionContext::new_with_config(
-        SessionConfig::new().with_target_partitions(partitions),
-    );
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(partitions));
     // Opened before profiling, like the fixture: listing and reading a footer is
     // not what is being asked about.
     let catalog = match &source {
@@ -97,7 +100,10 @@ async fn main() -> Result<()> {
         Some(_) => (instant("FROM"), instant("TO")),
         None => (Some(now - TimeDelta::seconds(LINES as i64)), Some(now)),
     };
-    let query = Query::new(ast).with_start(start).with_end(end).with_step(step);
+    let query = Query::new(ast)
+        .with_start(start)
+        .with_end(end)
+        .with_step(step);
 
     let logical = plan(&catalog, &query)?;
     if std::env::var_os("EXPLAIN").is_some() {

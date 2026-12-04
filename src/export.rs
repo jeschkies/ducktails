@@ -49,10 +49,7 @@ pub struct Layout {
 /// metadata key. One that shares a name with a stream label is written as
 /// `<key>_extracted`, which is what Loki calls it when both are on an entry.
 fn columns(stream_labels: &[String], metadata: &[String]) -> Vec<DfExpr> {
-    let mut columns = vec![
-        col(TIMESTAMP),
-        cast(col(LINE), DataType::Utf8).alias(LINE),
-    ];
+    let mut columns = vec![col(TIMESTAMP), cast(col(LINE), DataType::Utf8).alias(LINE)];
 
     columns.extend(
         stream_labels
@@ -66,7 +63,11 @@ fn columns(stream_labels: &[String], metadata: &[String]) -> Vec<DfExpr> {
         } else {
             key.clone()
         };
-        cast(label_value().call(vec![col(LABELS), lit(key.as_str())]), DataType::Utf8).alias(name)
+        cast(
+            label_value().call(vec![col(LABELS), lit(key.as_str())]),
+            DataType::Utf8,
+        )
+        .alias(name)
     }));
 
     columns
@@ -132,12 +133,18 @@ pub async fn parquet(
         Some(keys) => keys.clone(),
         None => {
             let keys = metadata_keys(ctx, windowed.clone()).await?;
-            eprintln!("structured metadata: {} keys: {}", keys.len(), keys.join(", "));
+            eprintln!(
+                "structured metadata: {} keys: {}",
+                keys.len(),
+                keys.join(", ")
+            );
             keys
         }
     };
 
-    let plan = windowed.project(columns(&stream_labels, &metadata))?.build()?;
+    let plan = windowed
+        .project(columns(&stream_labels, &metadata))?
+        .build()?;
 
     let written: Vec<String> = plan
         .schema()
@@ -166,9 +173,8 @@ pub async fn parquet(
     let frame = DataFrame::new(ctx.state(), plan);
     let counted = frame
         .write_parquet(
-            file.to_str().ok_or_else(|| {
-                DataFusionError::Plan(format!("{} is not UTF-8", file.display()))
-            })?,
+            file.to_str()
+                .ok_or_else(|| DataFusionError::Plan(format!("{} is not UTF-8", file.display())))?,
             DataFrameWriteOptions::new()
                 .with_single_file_output(true)
                 .with_sort_by(sort),
@@ -209,7 +215,10 @@ mod tests {
 
         let written = names(&columns(&streams, &metadata));
 
-        assert!(written.iter().any(|name| name == "pod_extracted"), "{written:?}");
+        assert!(
+            written.iter().any(|name| name == "pod_extracted"),
+            "{written:?}"
+        );
         assert!(written.iter().any(|name| name == "trace_id"), "{written:?}");
         assert_eq!(written.iter().filter(|name| *name == "pod").count(), 1);
     }

@@ -247,7 +247,11 @@ mod loki {
             *times.values().iter().min().expect("rows"),
             *times.values().iter().max().expect("rows"),
         );
-        let labels: Vec<String> = decoded.labels.iter().map(|(name, _)| name.clone()).collect();
+        let labels: Vec<String> = decoded
+            .labels
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
 
         let mut refs = Vec::new();
         for i in 0..COPIES {

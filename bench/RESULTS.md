@@ -276,3 +276,34 @@ flight times a working set of about 200 MB, and only the second part above shrin
 it. Answers still match Loki's (`diff`: 22,166 series, identical).
 
 The idle readings of 74 and 13 MB, against 800 MB before, are the same fix.
+
+## Final pass, with checks
+
+Loki and ducktails on Parquet in one session, then ducktails again alone for its
+memory (the harness read `anon` from podman's monitor scope as well as the
+container's, and a scope reporting 0 could win; it now takes the largest). The two
+ducktails passes agree to within about 1% on CPU and p95.
+
+| shape | Loki p95 | ducktails p95 | Loki CPU s/Mline | ducktails CPU s/Mline | Loki peak MB | ducktails peak MB |
+|---|---|---|---|---|---|---|
+| selector | 458 | 112 | 760 | 227 | 4,057 | 785 |
+| line_filter | 363 | 99 | 420 | 124 | 2,381 | 743 |
+| logfmt_filter | 393 | 111 | 627 | 195 | 2,935 | 712 |
+| sum_by | 341 | 22 | 175 | 13 | 1,938 | 548 |
+| count_over_time (10 min) | 15,168 | 8,584 | 984 | 757 | 3,112 | 3,533 |
+
+`count_over_time` moves between passes more than the others: Loki's CPU was 918
+and is now 984, and its peak 3.9 GB and now 3.1 GB. Read it as 15-25% less CPU for
+ducktails, not as a precise figure. Ducktails' peak there is still the highest
+memory number in the table and is 14% above Loki's.
+
+Checks on the final tree: all tests pass with and without the `jemalloc` feature,
+`cargo fmt --check` and `cargo clippy --all-targets` are clean, and the chunk-path
+divan benches are unchanged (ungrouped `count_over_time` 71 ms, `sum without`
+70 ms, stepped 103 ms, logs 83 and 47 ms). `diff` against Loki is identical for four
+shapes; `logfmt_filter` has identical lines and differs only in the
+`service_name_extracted` collision, on 185 of 5,000 entries. `compare.py` reports a
+varying number of differing series (185 to 518) for that shape because *Loki's*
+stream labels are not stable: asked the same question three times it gave a
+different label set for 586 of 5,000 entries (a `trace_id` present, then absent),
+where ducktails gave identical answers every time.

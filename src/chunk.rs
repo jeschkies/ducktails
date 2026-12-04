@@ -494,7 +494,11 @@ fn read_entries(
         // here as well would read every line twice.
         lines
             .try_append_view(block_id, at as u32, length as u32)
-            .map_err(|e| broken(format!("a line that is not UTF-8, or outside its block: {e}")))?;
+            .map_err(|e| {
+                broken(format!(
+                    "a line that is not UTF-8, or outside its block: {e}"
+                ))
+            })?;
 
         // Structured metadata: labels on the *entry* rather than the stream,
         // held as pairs of references into the chunk's symbol table. They go
